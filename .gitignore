@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+*.db
+*.db-wal
+*.db-shm
+pkg/
+src/*.egg-info/
+*.pkg.tar.zst

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KamuRadar
+GenericName=Kamu İlanları AI Takipçisi
+Comment=Türkiye kamu personel alım ilanlarını tarar ve yerel Ollama yapay zekası ile uygunluğunu analiz eder
+Exec=kamuradar
+Icon=kamuradar
+Terminal=false
+Categories=Office;Utility;Network;
+Keywords=kamu;kpss;ilan;kariyer;ollama;memur;
+StartupWMClass=kamuradar

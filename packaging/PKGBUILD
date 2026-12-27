@@ -1,0 +1,39 @@
+# Maintainer: KamuRadar
+pkgname=kamuradar
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Türkiye kamu personel alım ilanları takip ve yerel Ollama uygunluk analiz masaüstü uygulaması"
+arch=('any')
+url="https://github.com/local/kamu-radar"
+license=('MIT')
+depends=(
+    'python'
+    'pyside6'
+    'qt6-wayland'
+    'python-httpx'
+    'python-beautifulsoup4'
+    'python-lxml'
+    'python-pypdf'
+    'libnotify'
+    'xdg-utils'
+)
+optdepends=(
+    'ollama: Yerel yapay zeka ile derin ilan uygunluk analizi'
+    'ollama-cuda: NVIDIA GPU ile hızlandırılmış Ollama'
+    'ollama-rocm: AMD GPU ile hızlandırılmış Ollama'
+)
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+
+build() {
+    cd "$startdir/.."
+    python -m build --wheel --no-isolation
+}
+
+package() {
+    cd "$startdir/.."
+    python -m installer --destdir="$pkgdir" dist/*.whl
+    install -Dm644 packaging/kamuradar.desktop "$pkgdir/usr/share/applications/kamuradar.desktop"
+    install -Dm644 packaging/kamuradar.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/kamuradar.svg"
+    install -Dm644 packaging/kamuradar-scan.service "$pkgdir/usr/lib/systemd/user/kamuradar-scan.service"
+    install -Dm644 packaging/kamuradar-scan.timer "$pkgdir/usr/lib/systemd/user/kamuradar-scan.timer"
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=KamuRadar - Kamu İlanları Arka Plan Taraması ve Ollama Analizi
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/kamuradar scan
+Environment=PYTHONUNBUFFERED=1

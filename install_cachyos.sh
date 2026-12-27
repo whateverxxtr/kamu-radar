@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/kamuradar-app"
+BIN_DIR="$HOME/.local/bin"
+DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+
+echo "==> KamuRadar CachyOS / Arch Linux Kurulumu"
+
+# 1. Sistem bağımlılıklarını kontrol et (CachyOS / COSMIC Wayland uyumlu)
+if command -v pacman >/dev/null 2>&1; then
+    MISSING=()
+    command -v notify-send >/dev/null 2>&1 || MISSING+=(libnotify)
+    command -v xdg-open >/dev/null 2>&1 || MISSING+=(xdg-utils)
+    command -v python3 >/dev/null 2>&1 || MISSING+=(python)
+    if [[ ${#MISSING[@]} -gt 0 ]]; then
+        echo "==> Eksik sistem paketleri kuruluyor: ${MISSING[*]}"
+        sudo pacman -S --needed --noconfirm "${MISSING[@]}"
+    fi
+fi
+
+# 2. İzole Python sanal ortamı oluştur ve paketi kur
+echo "==> Sanal ortam kuruluyor: $APP_HOME/.venv"
+mkdir -p "$APP_HOME" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
+python3 -m venv "$APP_HOME/.venv"
+"$APP_HOME/.venv/bin/pip" install --upgrade pip >/dev/null
+"$APP_HOME/.venv/bin/pip" install "$PROJECT_DIR"
+
+# 3. Başlatıcı komut (.local/bin/kamuradar) — COSMIC Wayland + XWayland otomatik geçişli
+cat > "$BIN_DIR/kamuradar" <<EOF
+#!/usr/bin/env bash
+if [[ -n "\${WAYLAND_DISPLAY:-}" && -z "\${QT_QPA_PLATFORM:-}" ]]; then
+    export QT_QPA_PLATFORM="wayland;xcb"
+fi
+exec "$APP_HOME/.venv/bin/kamuradar" "\$@"
+EOF
+chmod +x "$BIN_DIR/kamuradar"
+
+# 4. Masaüstü kısayolu ve ikon (COSMIC Launcher & Dock)
+cp "$PROJECT_DIR/packaging/kamuradar.svg" "$ICON_DIR/kamuradar.svg"
+sed "s|^Exec=kamuradar|Exec=$BIN_DIR/kamuradar|" \
+    "$PROJECT_DIR/packaging/kamuradar.desktop" > "$DESKTOP_DIR/kamuradar.desktop"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true
+
+# 5. Ollama kontrolü
+if ! command -v ollama >/dev/null 2>&1; then
+    echo ""
+    echo "[Not] Ollama yüklü görünmüyor. CachyOS'ta kurmak için:"
+    echo "      sudo pacman -S ollama   # NVIDIA için ollama-cuda, AMD için ollama-rocm"
+    echo "      sudo systemctl enable --now ollama"
+    echo "      ollama pull qwen2.5:7b"
+else
+    echo "==> Ollama bulundu. Türkçe ilan analizi için önerilen model: ollama pull qwen2.5:7b"
+fi
+
+echo ""
+echo "Kurulum tamamlandı!"
+echo "  Masaüstünden 'KamuRadar' uygulamasını açabilir veya terminalde:"
+echo "    $BIN_DIR/kamuradar          # Masaüstü arayüzü"
+echo "    $BIN_DIR/kamuradar scan     # Tek seferlik tarama + bildirim"
+echo ""
+echo "Arka planda saatlik otomatik tarama için uygulama içindeki 'Ayarlar & Ollama'"
+echo "sekmesinden 'systemd Zamanlayıcıyı Kur / Güncelle' butonuna tıklaman yeterli."
