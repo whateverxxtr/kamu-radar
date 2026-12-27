@@ -4,7 +4,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Türkiye kamu personel alım ilanları takip ve yerel Ollama uygunluk analiz masaüstü uygulaması"
 arch=('any')
-url="https://github.com/local/kamu-radar"
+url="https://github.com/whateverxxtr/kamu-radar"
 license=('MIT')
 depends=(
     'python'
