@@ -14,6 +14,8 @@ from kamuradar.core.text_utils import (
     classify_job_category,
     clean_whitespace,
     extract_deadline_hint,
+    is_deadline_active,
+    normalize_deadline_iso,
 )
 from kamuradar.scrapers.base import (
     BaseScraper,
@@ -91,6 +93,9 @@ class KariyerKapisiScraper(BaseScraper):
 
                 if not deadline:
                     deadline = extract_deadline_hint(detail_text)
+                deadline_iso = normalize_deadline_iso(deadline)
+                if settings.hide_expired and not is_deadline_active(deadline_iso):
+                    continue
 
                 category = classify_job_category(title, category_hint, detail_text)
                 city_str = ", ".join(sorted(cities)) if cities else ""
@@ -105,7 +110,9 @@ class KariyerKapisiScraper(BaseScraper):
                         category=category,
                         city=city_str,
                         published_at=item["published_at"],
+                        application_start=enriched.get("start_date", "") if api_available and guid and isinstance(locals().get("enriched"), dict) else "",
                         deadline=deadline,
+                        deadline_iso=deadline_iso,
                         summary=detail_text[:350],
                         raw_text=detail_text,
                         metadata=meta,
@@ -253,6 +260,7 @@ class KariyerKapisiScraper(BaseScraper):
         return {
             "institution": institution,
             "title": title,
+            "start_date": start_date,
             "deadline": deadline,
             "category_hint": category_hint,
             "cities": sorted(cities),

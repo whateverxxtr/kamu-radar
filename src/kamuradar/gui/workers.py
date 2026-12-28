@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from PySide6.QtCore import QThread, Signal
 
+from kamuradar.analyzer.engine import EligibilityEngine
 from kamuradar.analyzer.ollama_client import OllamaClient
 from kamuradar.core.database import Database
 from kamuradar.core.models import EligibilityAnalysis, ScanSummary
-from kamuradar.services.notifier import DesktopNotifier
 from kamuradar.services.scanner import ScanService
 
 
@@ -33,7 +33,7 @@ class ScanWorker(QThread):
     def run(self) -> None:
         try:
             db = Database(self.db_path)
-            service = ScanService(db, notifier=DesktopNotifier())
+            service = ScanService(db)
             summary: ScanSummary = service.run_scan(
                 progress=self.progress_changed.emit,
                 notify=self.notify,
@@ -46,7 +46,7 @@ class ScanWorker(QThread):
 
 
 class ReanalyzeJobWorker(QThread):
-    finished_job = Signal(int, object)  # job_id, EligibilityAnalysis | None
+    finished_job = Signal(int, object)
     failed = Signal(str)
 
     def __init__(self, db_path: str, job_id: int) -> None:
@@ -66,7 +66,7 @@ class ReanalyzeJobWorker(QThread):
 
 class ReanalyzeAllWorker(QThread):
     progress_changed = Signal(str)
-    finished_all = Signal(int, int)  # analyzed, eligible
+    finished_all = Signal(int, int)
     failed = Signal(str)
 
     def __init__(self, db_path: str, limit: int = 80) -> None:
@@ -76,12 +76,12 @@ class ReanalyzeAllWorker(QThread):
 
     def run(self) -> None:
         try:
-            from kamuradar.analyzer.engine import EligibilityEngine
-
             db = Database(self.db_path)
             settings = db.get_settings()
             profile = db.get_profile()
-            jobs = db.list_jobs_needing_analysis(limit=self.limit, force_all=True)
+            jobs = db.list_jobs_needing_analysis(
+                limit=self.limit, force_all=True, active_only=settings.hide_expired
+            )
             engine = EligibilityEngine(settings)
             analyzed = 0
             eligible = 0
@@ -95,6 +95,42 @@ class ReanalyzeAllWorker(QThread):
                 if analysis.verdict in ("uygun", "kismen_uygun"):
                     eligible += 1
             self.finished_all.emit(analyzed, eligible)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class JobChatWorker(QThread):
+    answered = Signal(int, str, str)  # job_id, question, answer
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        db_path: str,
+        job_id: int,
+        question: str,
+        history: list[dict[str, str]],
+    ) -> None:
+        super().__init__()
+        self.db_path = db_path
+        self.job_id = job_id
+        self.question = question
+        self.history = list(history)
+
+    def run(self) -> None:
+        try:
+            db = Database(self.db_path)
+            item = db.get_job(self.job_id)
+            if not item:
+                self.failed.emit("İlan bulunamadı.")
+                return
+            engine = EligibilityEngine(db.get_settings())
+            answer = engine.ask_question(
+                item.job,
+                db.get_profile(),
+                self.question,
+                history=self.history,
+            )
+            self.answered.emit(self.job_id, self.question, answer)
         except Exception as exc:
             self.failed.emit(str(exc))
 

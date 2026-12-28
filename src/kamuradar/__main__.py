@@ -9,6 +9,9 @@ from kamuradar import __version__
 from kamuradar.analyzer.ollama_client import OllamaClient
 from kamuradar.core.database import Database
 from kamuradar.core.models import VERDICT_LABELS
+from kamuradar.core.text_utils import is_ocr_available
+from kamuradar.services.api_server import build_api_server
+from kamuradar.services.exporter import export_jobs_to_csv, export_jobs_to_ics
 from kamuradar.services.scanner import ScanService
 
 
@@ -29,16 +32,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Uygulamayı sistem tepsisinde gizli başlat",
     )
 
-    scan_p = sub.add_parser("scan", help="İlanları arka planda tara, analiz et ve bildirim gönder")
-    scan_p.add_argument("--no-notify", action="store_true", help="Masaüstü bildirimi gönderme")
-    scan_p.add_argument("--reanalyze", action="store_true", help="Kayıtlı ilanları da yeniden analiz et")
+    scan_p = sub.add_parser("scan", help="Aktif ilanları tara, analiz et ve bildirim/hatırlatıcı gönder")
+    scan_p.add_argument("--no-notify", action="store_true", help="Bildirim gönderme")
+    scan_p.add_argument("--reanalyze", action="store_true", help="Kayıtlı aktif ilanları yeniden analiz et")
     scan_p.add_argument("--limit", type=int, default=40, help="Analiz edilecek üst ilan limiti")
 
     list_p = sub.add_parser("list", help="Kayıtlı ilanları terminalde listele")
     list_p.add_argument("--eligible", action="store_true", help="Yalnızca uygun ve kısmen uygun ilanlar")
+    list_p.add_argument("--include-expired", action="store_true", help="Süresi geçen ilanları da göster")
     list_p.add_argument("--limit", type=int, default=25, help="Gösterilecek ilan sayısı")
 
-    sub.add_parser("status", help="Veritabanı ve Ollama durumunu göster")
+    exp_p = sub.add_parser("export", help="Aktif ilanları .ics takvim veya .csv dosyasına aktar")
+    exp_p.add_argument("--format", choices=["ics", "csv"], required=True, help="Çıktı formatı")
+    exp_p.add_argument("--out", required=True, help="Hedef dosya yolu")
+    exp_p.add_argument("--eligible", action="store_true", help="Yalnızca uygun/kısmen uygun ilanlar")
+    exp_p.add_argument("--include-expired", action="store_true", help="Süresi geçen ilanları da ekle")
+
+    srv_p = sub.add_parser("serve", help="Mobil uygulama entegrasyonu için yerel REST API sunucusunu başlat")
+    srv_p.add_argument("--host", default=None, help="Dinlenecek adres (ör. 127.0.0.1 veya 0.0.0.0)")
+    srv_p.add_argument("--port", type=int, default=None, help="Port numarası (varsayılan 8765)")
+    srv_p.add_argument("--token", default=None, help="İsteğe bağlı Bearer token")
+
+    sub.add_parser("status", help="Veritabanı, Ollama ve OCR durumunu göster")
     return parser
 
 
@@ -67,37 +82,72 @@ def main(argv: list[str] | None = None) -> int:
             state = f"OK ({sr.fetched_count} ilan, {sr.new_count} yeni)" if sr.ok else f"HATA: {sr.error}"
             print(f" - {sr.source_name}: {state}")
         print(
-            f"Toplam: {summary.total_fetched} çekildi | {summary.total_new} yeni | "
+            f"Toplam: {summary.total_fetched} aktif çekildi | {summary.total_new} yeni | "
             f"{summary.analyzed_count} analiz | {summary.eligible_count} uygun | "
-            f"{summary.notified_count} bildirim"
+            f"{summary.notified_count} bildirim | {summary.reminded_count} son gün hatırlatması"
         )
         return 0
 
     if cmd == "list":
         verdict = "uygun_ve_kismen" if args.eligible else None
-        items = db.list_jobs(verdict=verdict, limit=args.limit)
+        items = db.list_jobs(
+            verdict=verdict,
+            active_only=not args.include_expired,
+            limit=args.limit,
+        )
         if not items:
-            print("Kayıtlı ilan bulunamadı. Önce `kamuradar scan` çalıştırın.")
+            print("Aktif ilan bulunamadı. Önce `kamuradar scan` çalıştırın.")
             return 0
         for item in items:
             v = item.analysis.verdict if item.analysis else "bekliyor"
             sc = item.analysis.score if item.analysis else 0
             label = VERDICT_LABELS.get(v, v)
             inst = f"{item.job.institution} — " if item.job.institution else ""
-            print(f"[{label:12s} %{sc:3d}] {inst}{item.job.title}")
+            dead = f" [Son: {item.job.deadline or item.job.deadline_iso}]" if (item.job.deadline or item.job.deadline_iso) else ""
+            print(f"[{label:12s} %{sc:3d}] {inst}{item.job.title}{dead}")
             print(f"               {item.job.url}")
         return 0
 
+    if cmd == "export":
+        verdict = "uygun_ve_kismen" if args.eligible else None
+        items = db.list_jobs(
+            verdict=verdict,
+            active_only=not args.include_expired,
+            limit=500,
+        )
+        if args.format == "ics":
+            n = export_jobs_to_ics(items, args.out)
+            print(f"{n} ilan takvim dosyasına aktarıldı: {args.out}")
+        else:
+            n = export_jobs_to_csv(items, args.out)
+            print(f"{n} ilan CSV dosyasına aktarıldı: {args.out}")
+        return 0
+
+    if cmd == "serve":
+        server = build_api_server(db, host=args.host, port=args.port, token=args.token)
+        addr, port = server.server_address
+        print(f"KamuRadar yerel REST API çalışıyor: http://{addr}:{port}/api/health", flush=True)
+        print("Durdurmak için Ctrl+C.", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nSunucu kapatıldı.")
+        finally:
+            server.server_close()
+        return 0
+
     if cmd == "status":
-        stats = db.get_stats()
+        stats = db.get_stats(active_only=True)
         settings = db.get_settings()
         ok, msg, models = OllamaClient(settings.ollama_url).health_check()
         print(f"Veritabanı : {db.db_path}")
         print(
-            f"İlanlar    : Toplam {stats['total']} | Uygun {stats['uygun']} | "
-            f"Kısmen {stats['kismen_uygun']} | Favori {stats['favori']} | Başvuruldu {stats['basvuruldu']}"
+            f"Aktif İlan : Toplam {stats['total']} | Uygun {stats['uygun']} | "
+            f"Kısmen {stats['kismen_uygun']} | Favori {stats['favori']} | "
+            f"Başvuruldu {stats['basvuruldu']} (Gizlenen süresi geçmiş: {stats['expired']})"
         )
         print(f"Ollama     : {'AKTİF' if ok else 'KAPALI'} — {msg}")
+        print(f"Türkçe OCR : {'HAZIR (tesseract+poppler)' if is_ocr_available() else 'Opsiyonel (tesseract tesseract-data-tur poppler kurulu değil)'}")
         if models:
             print(f"Modeller   : {', '.join(models)}")
         return 0

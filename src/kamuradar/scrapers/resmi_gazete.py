@@ -12,9 +12,12 @@ from kamuradar.core.models import AppSettings, JobPosting
 from kamuradar.core.text_utils import (
     classify_job_category,
     clean_whitespace,
-    extract_deadline_hint,
+    extract_date_range_hints,
     extract_text_from_pdf_bytes,
+    is_deadline_active,
     is_personnel_announcement,
+    normalize_deadline_iso,
+    parse_turkish_date,
 )
 from kamuradar.scrapers.base import BaseScraper, ProgressCallback, build_http_client
 
@@ -75,7 +78,13 @@ class ResmiGazeteScraper(BaseScraper):
         postings: list[JobPosting] = []
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = {
-                pool.submit(self._download_and_parse_pdf, pdf_url, label, iso_date): idx
+                pool.submit(
+                    self._download_and_parse_pdf,
+                    pdf_url,
+                    label,
+                    iso_date,
+                    settings.enable_pdf_ocr,
+                ): idx
                 for idx, (pdf_url, label, iso_date) in enumerate(candidate_pdfs)
             }
             ordered_hits: list[tuple[int, JobPosting]] = []
@@ -86,6 +95,8 @@ class ResmiGazeteScraper(BaseScraper):
                 except Exception:
                     job = None
                 if job is not None:
+                    if settings.hide_expired and not is_deadline_active(job.deadline_iso):
+                        continue
                     ordered_hits.append((idx, job))
             ordered_hits.sort(key=lambda x: x[0])
             postings = [j for _, j in ordered_hits[:max_jobs]]
@@ -93,14 +104,14 @@ class ResmiGazeteScraper(BaseScraper):
         return postings
 
     def _download_and_parse_pdf(
-        self, pdf_url: str, anchor_label: str, iso_date: str
+        self, pdf_url: str, anchor_label: str, iso_date: str, enable_ocr: bool = True
     ) -> JobPosting | None:
         with build_http_client(timeout=15.0) as client:
             pdf_resp = client.get(pdf_url)
             if pdf_resp.status_code != 200 or not pdf_resp.content.startswith(b"%PDF"):
                 return None
 
-        pdf_text = extract_text_from_pdf_bytes(pdf_resp.content)
+        pdf_text = extract_text_from_pdf_bytes(pdf_resp.content, enable_ocr=enable_ocr)
         if not pdf_text:
             return None
         if not is_personnel_announcement(anchor_label, pdf_text):
@@ -108,7 +119,9 @@ class ResmiGazeteScraper(BaseScraper):
 
         institution, title = self._derive_institution_and_title(anchor_label, pdf_text)
         category = classify_job_category(title, "", pdf_text)
-        deadline = extract_deadline_hint(pdf_text)
+        start_date, deadline = extract_date_range_hints(pdf_text)
+        ref_date = parse_turkish_date(iso_date)
+        deadline_iso = normalize_deadline_iso(deadline, reference_date=ref_date)
         ext_id = pdf_url.rsplit("/", 1)[-1]
 
         return JobPosting(
@@ -120,7 +133,9 @@ class ResmiGazeteScraper(BaseScraper):
             category=category,
             city="",
             published_at=iso_date,
+            application_start=start_date,
             deadline=deadline,
+            deadline_iso=deadline_iso,
             summary=pdf_text[:350],
             raw_text=pdf_text,
             pdf_urls=[pdf_url],

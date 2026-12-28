@@ -1,10 +1,10 @@
-"""SQLite persistence layer for KamuRadar."""
+"""SQLite persistence layer for KamuRadar (with automatic non-destructive schema migration)."""
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 import json
 import sqlite3
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,11 @@ from kamuradar.core.models import (
     UserProfile,
 )
 from kamuradar.core.paths import get_default_db_path
-from kamuradar.core.text_utils import compute_content_hash
+from kamuradar.core.text_utils import (
+    compute_content_hash,
+    days_until_deadline,
+    normalize_deadline_iso,
+)
 
 
 def utc_now_iso() -> str:
@@ -43,7 +47,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     category TEXT NOT NULL DEFAULT 'diger',
     city TEXT NOT NULL DEFAULT '',
     published_at TEXT NOT NULL DEFAULT '',
+    application_start TEXT NOT NULL DEFAULT '',
     deadline TEXT NOT NULL DEFAULT '',
+    deadline_iso TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL DEFAULT '',
     raw_text TEXT NOT NULL DEFAULT '',
     pdf_urls_json TEXT NOT NULL DEFAULT '[]',
@@ -52,7 +58,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     user_status TEXT NOT NULL DEFAULT 'yeni',
+    application_stage TEXT NOT NULL DEFAULT 'hazirlik',
+    user_notes TEXT NOT NULL DEFAULT '',
+    checklist_json TEXT NOT NULL DEFAULT '[]',
     notified_at TEXT,
+    deadline_reminded_json TEXT NOT NULL DEFAULT '[]',
     UNIQUE(source, external_id)
 );
 
@@ -70,6 +80,8 @@ CREATE TABLE IF NOT EXISTS analyses (
     summary TEXT NOT NULL DEFAULT '',
     reasons_for_json TEXT NOT NULL DEFAULT '[]',
     reasons_against_json TEXT NOT NULL DEFAULT '[]',
+    required_documents_json TEXT NOT NULL DEFAULT '[]',
+    osym_codes_json TEXT NOT NULL DEFAULT '[]',
     extracted_deadline TEXT NOT NULL DEFAULT '',
     extracted_kpss TEXT NOT NULL DEFAULT '',
     model_used TEXT NOT NULL DEFAULT '',
@@ -93,6 +105,20 @@ CREATE TABLE IF NOT EXISTS scan_logs (
 );
 """
 
+_JOB_MIGRATIONS = (
+    ("application_start", "TEXT NOT NULL DEFAULT ''"),
+    ("deadline_iso", "TEXT NOT NULL DEFAULT ''"),
+    ("application_stage", "TEXT NOT NULL DEFAULT 'hazirlik'"),
+    ("user_notes", "TEXT NOT NULL DEFAULT ''"),
+    ("checklist_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("deadline_reminded_json", "TEXT NOT NULL DEFAULT '[]'"),
+)
+
+_ANALYSIS_MIGRATIONS = (
+    ("required_documents_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("osym_codes_json", "TEXT NOT NULL DEFAULT '[]'"),
+)
+
 
 class Database:
     """Thread-safe-per-call SQLite repository for KamuRadar."""
@@ -111,6 +137,34 @@ class Database:
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            self._apply_migrations(conn)
+
+    def _apply_migrations(self, conn: sqlite3.Connection) -> None:
+        job_cols = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        for col, col_def in _JOB_MIGRATIONS:
+            if col not in job_cols:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {col_def}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_deadline_iso ON jobs(deadline_iso)")
+
+        ana_cols = {row["name"] for row in conn.execute("PRAGMA table_info(analyses)").fetchall()}
+        for col, col_def in _ANALYSIS_MIGRATIONS:
+            if col not in ana_cols:
+                conn.execute(f"ALTER TABLE analyses ADD COLUMN {col} {col_def}")
+
+        # Backfill deadline_iso for any previously saved rows that only had raw deadline text
+        rows = conn.execute(
+            "SELECT id, deadline, published_at FROM jobs WHERE deadline != '' AND deadline_iso = ''"
+        ).fetchall()
+        for row in rows:
+            ref = None
+            if row["published_at"]:
+                try:
+                    ref = date.fromisoformat(row["published_at"][:10])
+                except ValueError:
+                    ref = None
+            iso = normalize_deadline_iso(row["deadline"], reference_date=ref)
+            if iso:
+                conn.execute("UPDATE jobs SET deadline_iso = ? WHERE id = ?", (iso, row["id"]))
 
     # --- KV: Profile & Settings ---
 
@@ -155,15 +209,19 @@ class Database:
     # --- Jobs ---
 
     def upsert_job(self, job: JobPosting) -> tuple[int, bool, bool]:
-        """Insert or update a job posting.
-
-        Returns:
-            (job_id, is_new, content_changed)
-        """
+        """Insert or update a job posting. Returns (job_id, is_new, content_changed)."""
         now = utc_now_iso()
+        ref_date = None
+        if job.published_at:
+            try:
+                ref_date = date.fromisoformat(job.published_at[:10])
+            except ValueError:
+                ref_date = None
+        deadline_iso = job.deadline_iso or normalize_deadline_iso(job.deadline, reference_date=ref_date)
         content_hash = job.content_hash or compute_content_hash(
             [job.title, job.institution, job.deadline, job.raw_text[:20000]]
         )
+
         with self._connect() as conn:
             existing = conn.execute(
                 "SELECT id, content_hash, raw_text FROM jobs WHERE source = ? AND external_id = ?",
@@ -175,9 +233,10 @@ class Database:
                     """
                     INSERT INTO jobs(
                         source, external_id, title, institution, url, category, city,
-                        published_at, deadline, summary, raw_text, pdf_urls_json,
-                        metadata_json, content_hash, first_seen_at, last_seen_at, user_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'yeni')
+                        published_at, application_start, deadline, deadline_iso,
+                        summary, raw_text, pdf_urls_json, metadata_json, content_hash,
+                        first_seen_at, last_seen_at, user_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'yeni')
                     """,
                     (
                         job.source,
@@ -188,7 +247,9 @@ class Database:
                         job.category,
                         job.city,
                         job.published_at,
+                        job.application_start,
                         job.deadline,
+                        deadline_iso,
                         job.summary,
                         job.raw_text,
                         json.dumps(job.pdf_urls, ensure_ascii=False),
@@ -204,7 +265,6 @@ class Database:
             old_hash = existing["content_hash"]
             old_raw_len = len(existing["raw_text"] or "")
             new_raw_len = len(job.raw_text or "")
-            # Only overwrite raw_text if the new fetch has meaningful text or content actually changed
             best_raw = job.raw_text if new_raw_len >= old_raw_len or old_raw_len == 0 else existing["raw_text"]
             changed = (old_hash != content_hash) and (new_raw_len > 0)
             conn.execute(
@@ -216,7 +276,9 @@ class Database:
                     category = ?,
                     city = CASE WHEN ? != '' THEN ? ELSE city END,
                     published_at = CASE WHEN ? != '' THEN ? ELSE published_at END,
+                    application_start = CASE WHEN ? != '' THEN ? ELSE application_start END,
                     deadline = CASE WHEN ? != '' THEN ? ELSE deadline END,
+                    deadline_iso = CASE WHEN ? != '' THEN ? ELSE deadline_iso END,
                     summary = CASE WHEN ? != '' THEN ? ELSE summary END,
                     raw_text = ?,
                     pdf_urls_json = CASE WHEN ? != '[]' THEN ? ELSE pdf_urls_json END,
@@ -235,8 +297,12 @@ class Database:
                     job.city,
                     job.published_at,
                     job.published_at,
+                    job.application_start,
+                    job.application_start,
                     job.deadline,
                     job.deadline,
+                    deadline_iso,
+                    deadline_iso,
                     job.summary,
                     job.summary,
                     best_raw,
@@ -256,7 +322,8 @@ class Database:
                 """
                 SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
                        a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
-                       a.reasons_against_json, a.extracted_deadline, a.extracted_kpss,
+                       a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+                       a.extracted_deadline, a.extracted_kpss,
                        a.model_used, a.analyzed_at, a.raw_response
                 FROM jobs j
                 LEFT JOIN analyses a ON a.job_id = j.id
@@ -276,17 +343,24 @@ class Database:
         source: str | None = None,
         user_status: str | None = None,
         include_hidden: bool = False,
+        active_only: bool = True,
+        today: date | None = None,
         search: str = "",
         limit: int = 300,
     ) -> list[JobWithAnalysis]:
         clauses: list[str] = []
         params: list[Any] = []
+        today_iso = (today or date.today()).isoformat()
 
         if not include_hidden and user_status != "gizli":
             clauses.append("j.user_status != 'gizli'")
         if user_status:
             clauses.append("j.user_status = ?")
             params.append(user_status)
+        if active_only and user_status not in ("basvuruldu", "gizli"):
+            # Show ongoing or not-yet-started deadlines (deadline_iso >= today) or unknown deadline ('')
+            clauses.append("(j.deadline_iso = '' OR j.deadline_iso >= ?)")
+            params.append(today_iso)
         if verdict:
             if verdict == "uygun_ve_kismen":
                 clauses.append("a.verdict IN ('uygun', 'kismen_uygun')")
@@ -312,7 +386,8 @@ class Database:
         sql = f"""
             SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
                    a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
-                   a.reasons_against_json, a.extracted_deadline, a.extracted_kpss,
+                   a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+                   a.extracted_deadline, a.extracted_kpss,
                    a.model_used, a.analyzed_at, a.raw_response
             FROM jobs j
             LEFT JOIN analyses a ON a.job_id = j.id
@@ -327,6 +402,7 @@ class Database:
                     ELSE 3
                 END ASC,
                 COALESCE(a.score, 0) DESC,
+                CASE WHEN j.deadline_iso = '' THEN '9999-12-31' ELSE j.deadline_iso END ASC,
                 j.first_seen_at DESC
             LIMIT ?
         """
@@ -336,24 +412,39 @@ class Database:
             rows = conn.execute(sql, params).fetchall()
             return [self._row_to_job_with_analysis(r) for r in rows]
 
-    def list_jobs_needing_analysis(self, limit: int = 50, force_all: bool = False) -> list[JobPosting]:
+    def list_jobs_needing_analysis(
+        self,
+        limit: int = 50,
+        force_all: bool = False,
+        active_only: bool = True,
+        today: date | None = None,
+    ) -> list[JobPosting]:
+        today_iso = (today or date.today()).isoformat()
+        active_clause = "AND (j.deadline_iso = '' OR j.deadline_iso >= ?)" if active_only else ""
+        params: list[Any] = [today_iso, limit] if active_only else [limit]
+
         with self._connect() as conn:
             if force_all:
                 rows = conn.execute(
-                    "SELECT * FROM jobs WHERE user_status != 'gizli' ORDER BY first_seen_at DESC LIMIT ?",
-                    (limit,),
+                    f"""
+                    SELECT j.* FROM jobs j
+                    WHERE j.user_status != 'gizli' {active_clause}
+                    ORDER BY j.first_seen_at DESC LIMIT ?
+                    """,
+                    params,
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT j.* FROM jobs j
                     LEFT JOIN analyses a ON a.job_id = j.id
                     WHERE j.user_status != 'gizli'
+                      {active_clause}
                       AND (a.job_id IS NULL OR a.verdict = 'bekliyor' OR a.model_used = 'prefilter-only')
                     ORDER BY j.first_seen_at DESC
                     LIMIT ?
                     """,
-                    (limit,),
+                    params,
                 ).fetchall()
             return [self._row_to_job(r) for r in rows]
 
@@ -365,8 +456,9 @@ class Database:
                 INSERT INTO analyses(
                     job_id, verdict, score, prefilter_score, prefilter_notes_json,
                     matched_positions_json, summary, reasons_for_json, reasons_against_json,
+                    required_documents_json, osym_codes_json,
                     extracted_deadline, extracted_kpss, model_used, analyzed_at, raw_response
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     verdict = excluded.verdict,
                     score = excluded.score,
@@ -376,6 +468,8 @@ class Database:
                     summary = excluded.summary,
                     reasons_for_json = excluded.reasons_for_json,
                     reasons_against_json = excluded.reasons_against_json,
+                    required_documents_json = excluded.required_documents_json,
+                    osym_codes_json = excluded.osym_codes_json,
                     extracted_deadline = excluded.extracted_deadline,
                     extracted_kpss = excluded.extracted_kpss,
                     model_used = excluded.model_used,
@@ -392,6 +486,8 @@ class Database:
                     analysis.summary,
                     json.dumps(analysis.reasons_for, ensure_ascii=False),
                     json.dumps(analysis.reasons_against, ensure_ascii=False),
+                    json.dumps(analysis.required_documents, ensure_ascii=False),
+                    json.dumps(analysis.osym_codes, ensure_ascii=False),
                     analysis.extracted_deadline,
                     analysis.extracted_kpss,
                     analysis.model_used,
@@ -400,18 +496,62 @@ class Database:
                 ),
             )
             if analysis.extracted_deadline:
+                iso = normalize_deadline_iso(analysis.extracted_deadline)
                 conn.execute(
-                    "UPDATE jobs SET deadline = CASE WHEN deadline = '' THEN ? ELSE deadline END WHERE id = ?",
-                    (analysis.extracted_deadline, analysis.job_id),
+                    """
+                    UPDATE jobs SET
+                        deadline = CASE WHEN deadline = '' THEN ? ELSE deadline END,
+                        deadline_iso = CASE WHEN deadline_iso = '' AND ? != '' THEN ? ELSE deadline_iso END
+                    WHERE id = ?
+                    """,
+                    (analysis.extracted_deadline, iso, iso, analysis.job_id),
                 )
 
-    def clear_analyses(self) -> None:
-        with self._connect() as conn:
-            conn.execute("DELETE FROM analyses")
+            # Seed job checklist automatically if empty and analysis found required documents
+            if analysis.required_documents:
+                row = conn.execute(
+                    "SELECT checklist_json FROM jobs WHERE id = ?", (analysis.job_id,)
+                ).fetchone()
+                if row and row["checklist_json"] in ("", "[]"):
+                    seeded = [{"text": doc, "done": False} for doc in analysis.required_documents]
+                    conn.execute(
+                        "UPDATE jobs SET checklist_json = ? WHERE id = ?",
+                        (json.dumps(seeded, ensure_ascii=False), analysis.job_id),
+                    )
 
     def set_job_status(self, job_id: int, status: str) -> None:
         with self._connect() as conn:
             conn.execute("UPDATE jobs SET user_status = ? WHERE id = ?", (status, job_id))
+            if status == "basvuruldu":
+                conn.execute(
+                    "UPDATE jobs SET application_stage = CASE WHEN application_stage = 'hazirlik' THEN 'basvuruldu' ELSE application_stage END WHERE id = ?",
+                    (job_id,),
+                )
+
+    def update_job_tracking(
+        self,
+        job_id: int,
+        *,
+        application_stage: str | None = None,
+        user_notes: str | None = None,
+        checklist: list[dict[str, Any]] | None = None,
+    ) -> None:
+        updates: list[str] = []
+        params: list[Any] = []
+        if application_stage is not None:
+            updates.append("application_stage = ?")
+            params.append(application_stage)
+        if user_notes is not None:
+            updates.append("user_notes = ?")
+            params.append(user_notes)
+        if checklist is not None:
+            updates.append("checklist_json = ?")
+            params.append(json.dumps(checklist, ensure_ascii=False))
+        if not updates:
+            return
+        params.append(job_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE jobs SET {', '.join(updates)} WHERE id = ?", params)
 
     def mark_notified(self, job_ids: list[int]) -> None:
         if not job_ids:
@@ -423,51 +563,133 @@ class Database:
                 [(now, jid) for jid in job_ids],
             )
 
+    def mark_deadline_reminded(self, job_id: int, threshold_day: int) -> None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT deadline_reminded_json FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if not row:
+                return
+            existing = json.loads(row["deadline_reminded_json"] or "[]")
+            if threshold_day not in existing:
+                existing.append(threshold_day)
+                conn.execute(
+                    "UPDATE jobs SET deadline_reminded_json = ? WHERE id = ?",
+                    (json.dumps(sorted(existing)), job_id),
+                )
+
     def get_unnotified_eligible_jobs(
-        self, verdicts: list[str], min_score: int
+        self,
+        verdicts: list[str],
+        min_score: int,
+        *,
+        today: date | None = None,
     ) -> list[JobWithAnalysis]:
         if not verdicts:
             return []
+        today_iso = (today or date.today()).isoformat()
         placeholders = ",".join("?" for _ in verdicts)
         sql = f"""
             SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
                    a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
-                   a.reasons_against_json, a.extracted_deadline, a.extracted_kpss,
+                   a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+                   a.extracted_deadline, a.extracted_kpss,
                    a.model_used, a.analyzed_at, a.raw_response
             FROM jobs j
             INNER JOIN analyses a ON a.job_id = j.id
             WHERE j.notified_at IS NULL
               AND j.user_status != 'gizli'
+              AND (j.deadline_iso = '' OR j.deadline_iso >= ?)
               AND a.verdict IN ({placeholders})
               AND a.score >= ?
             ORDER BY a.score DESC, j.first_seen_at DESC
         """
         with self._connect() as conn:
-            rows = conn.execute(sql, [*verdicts, int(min_score)]).fetchall()
+            rows = conn.execute(sql, [today_iso, *verdicts, int(min_score)]).fetchall()
             return [self._row_to_job_with_analysis(r) for r in rows]
 
-    def get_stats(self) -> dict[str, int]:
+    def get_jobs_needing_deadline_reminder(
+        self,
+        *,
+        thresholds: tuple[int, ...] = (3, 1),
+        today: date | None = None,
+    ) -> list[tuple[JobWithAnalysis, int, int]]:
+        """Find favorite/eligible active jobs within 3 days or 1 day of deadline.
+
+        Returns list of (JobWithAnalysis, days_remaining, threshold_triggered).
+        """
+        ref = today or date.today()
+        today_iso = ref.isoformat()
         with self._connect() as conn:
-            total = conn.execute("SELECT COUNT(*) FROM jobs WHERE user_status != 'gizli'").fetchone()[0]
-            uygun = conn.execute(
+            rows = conn.execute(
                 """
+                SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
+                       a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
+                       a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+                       a.extracted_deadline, a.extracted_kpss,
+                       a.model_used, a.analyzed_at, a.raw_response
+                FROM jobs j
+                LEFT JOIN analyses a ON a.job_id = j.id
+                WHERE j.deadline_iso != ''
+                  AND j.deadline_iso >= ?
+                  AND j.user_status NOT IN ('gizli', 'basvuruldu')
+                  AND (j.user_status = 'favori' OR a.verdict = 'uygun')
+                ORDER BY j.deadline_iso ASC
+                """,
+                (today_iso,),
+            ).fetchall()
+
+        results: list[tuple[JobWithAnalysis, int, int]] = []
+        for r in rows:
+            item = self._row_to_job_with_analysis(r)
+            rem = days_until_deadline(item.job.deadline_iso, today=ref)
+            if rem is None or rem < 0:
+                continue
+            reminded = set(item.job.deadline_reminded_days)
+            # Trigger the tightest applicable threshold (1 day takes precedence over 3 days)
+            for th in sorted(thresholds):
+                if rem <= th and th not in reminded:
+                    results.append((item, rem, th))
+                    break
+        return results
+
+    def get_stats(self, *, active_only: bool = True, today: date | None = None) -> dict[str, int]:
+        today_iso = (today or date.today()).isoformat()
+        active_sql = "AND (j.deadline_iso = '' OR j.deadline_iso >= ?)" if active_only else ""
+        active_args = (today_iso,) if active_only else ()
+
+        with self._connect() as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM jobs j WHERE j.user_status != 'gizli' {active_sql}",
+                active_args,
+            ).fetchone()[0]
+            uygun = conn.execute(
+                f"""
                 SELECT COUNT(*) FROM jobs j
                 JOIN analyses a ON a.job_id = j.id
-                WHERE j.user_status != 'gizli' AND a.verdict = 'uygun'
-                """
+                WHERE j.user_status != 'gizli' {active_sql} AND a.verdict = 'uygun'
+                """,
+                active_args,
             ).fetchone()[0]
             kismen = conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) FROM jobs j
                 JOIN analyses a ON a.job_id = j.id
-                WHERE j.user_status != 'gizli' AND a.verdict = 'kismen_uygun'
-                """
+                WHERE j.user_status != 'gizli' {active_sql} AND a.verdict = 'kismen_uygun'
+                """,
+                active_args,
+            ).fetchone()[0]
+            expired = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE user_status != 'gizli' AND deadline_iso != '' AND deadline_iso < ?",
+                (today_iso,),
             ).fetchone()[0]
             yeni = conn.execute(
-                "SELECT COUNT(*) FROM jobs WHERE user_status = 'yeni'"
+                f"SELECT COUNT(*) FROM jobs j WHERE j.user_status = 'yeni' {active_sql}",
+                active_args,
             ).fetchone()[0]
             favori = conn.execute(
-                "SELECT COUNT(*) FROM jobs WHERE user_status = 'favori'"
+                f"SELECT COUNT(*) FROM jobs j WHERE j.user_status = 'favori' {active_sql}",
+                active_args,
             ).fetchone()[0]
             basvuruldu = conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE user_status = 'basvuruldu'"
@@ -476,6 +698,7 @@ class Database:
                 "total": int(total),
                 "uygun": int(uygun),
                 "kismen_uygun": int(kismen),
+                "expired": int(expired),
                 "yeni": int(yeni),
                 "favori": int(favori),
                 "basvuruldu": int(basvuruldu),
@@ -543,7 +766,9 @@ class Database:
             category=row["category"],
             city=row["city"],
             published_at=row["published_at"],
+            application_start=row["application_start"] or "",
             deadline=row["deadline"],
+            deadline_iso=row["deadline_iso"] or "",
             summary=row["summary"],
             raw_text=row["raw_text"],
             pdf_urls=json.loads(row["pdf_urls_json"] or "[]"),
@@ -551,7 +776,11 @@ class Database:
             content_hash=row["content_hash"],
             first_seen_at=row["first_seen_at"],
             user_status=row["user_status"],
+            application_stage=row["application_stage"] or "hazirlik",
+            user_notes=row["user_notes"] or "",
+            checklist=json.loads(row["checklist_json"] or "[]"),
             notified_at=row["notified_at"],
+            deadline_reminded_days=json.loads(row["deadline_reminded_json"] or "[]"),
         )
 
     @classmethod
@@ -569,6 +798,8 @@ class Database:
                 summary=row["a_summary"] or "",
                 reasons_for=json.loads(row["reasons_for_json"] or "[]"),
                 reasons_against=json.loads(row["reasons_against_json"] or "[]"),
+                required_documents=json.loads(row["required_documents_json"] or "[]"),
+                osym_codes=json.loads(row["osym_codes_json"] or "[]"),
                 extracted_deadline=row["extracted_deadline"] or "",
                 extracted_kpss=row["extracted_kpss"] or "",
                 model_used=row["model_used"] or "",

@@ -1,4 +1,4 @@
-"""Fast deterministic Turkish pre-filter and smart context excerpt builder for Ollama."""
+"""Fast deterministic Turkish pre-filter (including ÖSYM nitelik kodları) and focused excerpt builder."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ from dataclasses import dataclass, field
 import re
 
 from kamuradar.core.models import JOB_CATEGORIES, JobPosting, UserProfile
+from kamuradar.core.nitelik_kodlari import extract_osym_codes, match_osym_codes
 from kamuradar.core.text_utils import (
     extract_deadline_hint,
     extract_kpss_types,
+    extract_required_documents_heuristic,
     tr_fold,
     tr_lower,
 )
@@ -21,10 +23,12 @@ CATEGORY_NAME_MAP = dict(JOB_CATEGORIES)
 class PrefilterResult:
     score: int  # 0-100
     hard_reject: bool = False
-    verdict_hint: str = "belirsiz"  # uygun, kismen_uygun, uygun_degil, belirsiz
+    verdict_hint: str = "belirsiz"
     notes: list[str] = field(default_factory=list)
     reasons_for: list[str] = field(default_factory=list)
     reasons_against: list[str] = field(default_factory=list)
+    required_documents: list[str] = field(default_factory=list)
+    osym_codes: list[str] = field(default_factory=list)
     extracted_kpss: str = ""
     extracted_deadline: str = ""
 
@@ -54,7 +58,7 @@ _EDUCATION_RANK = {
 
 
 def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
-    """Quick rule-based screening before sending an announcement to Ollama."""
+    """Quick rule-based screening including ÖSYM qualification codes before Ollama analysis."""
     title_l = tr_lower(job.title)
     title_f = tr_fold(job.title)
     full_text = f"{job.institution}\n{job.title}\n{job.city}\n{job.raw_text}"
@@ -70,11 +74,15 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
     kpss_types = extract_kpss_types(full_text)
     extracted_kpss = ", ".join(kpss_types[:6])
     extracted_deadline = job.deadline or extract_deadline_hint(full_text)
+    required_docs = extract_required_documents_heuristic(full_text)
+
+    # Extract & match ÖSYM qualification codes
+    detected_codes = extract_osym_codes(full_text)
+    osym_code_labels = [f"{c.code} — {c.title}" for c in detected_codes]
 
     # 1. Category preference check
     if profile.target_categories and job.category not in profile.target_categories:
         cat_label = CATEGORY_NAME_MAP.get(job.category, job.category)
-        hard_reject = True
         reasons_against.append(f"Kadro türü ({cat_label}) takip tercihlerinizde kapalı.")
         notes.append(f"Kategori dışlandı: {cat_label}")
         return PrefilterResult(
@@ -83,6 +91,8 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
             verdict_hint="uygun_degil",
             notes=notes,
             reasons_against=reasons_against,
+            required_documents=required_docs,
+            osym_codes=osym_code_labels,
             extracted_kpss=extracted_kpss,
             extracted_deadline=extracted_deadline,
         )
@@ -93,7 +103,6 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
         if not kw_f:
             continue
         if kw_f in title_f:
-            hard_reject = True
             reasons_against.append(f"Başlık hariç tutulan kelimeyi içeriyor: '{kw}'.")
             notes.append(f"Hariç kelime: {kw}")
             return PrefilterResult(
@@ -102,6 +111,8 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
                 verdict_hint="uygun_degil",
                 notes=notes,
                 reasons_against=reasons_against,
+                required_documents=required_docs,
+                osym_codes=osym_code_labels,
                 extracted_kpss=extracted_kpss,
                 extracted_deadline=extracted_deadline,
             )
@@ -115,7 +126,6 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
         and "öğretim görevlisi" not in title_l
         and user_edu_rank < _EDUCATION_RANK["doktora"]
     ):
-        hard_reject = True
         reasons_against.append(
             "Öğretim üyesi alımı doktora/doçentlik düzeyi gerektirir; profil eğitim düzeyi düşük."
         )
@@ -126,11 +136,26 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
             verdict_hint="uygun_degil",
             notes=notes,
             reasons_against=reasons_against,
+            required_documents=required_docs,
+            osym_codes=osym_code_labels,
             extracted_kpss=extracted_kpss,
             extracted_deadline=extracted_deadline,
         )
 
-    # 4. Department & include keyword matches
+    # 4. ÖSYM Nitelik Kodu matching
+    if detected_codes:
+        matched_codes, conflicting_codes = match_osym_codes(detected_codes, profile)
+        if matched_codes:
+            score += min(20, 10 + 4 * len(matched_codes))
+            code_txt = ", ".join(f"{c.code} ({c.title})" for c in matched_codes[:4])
+            reasons_for.append(f"ÖSYM nitelik kodu eşleşti: {code_txt}.")
+            notes.append(f"ÖSYM kodu eşleşti: {', '.join(c.code for c in matched_codes[:5])}")
+        if conflicting_codes:
+            score -= 18
+            conf_txt = ", ".join(f"{c.code} ({c.title})" for c in conflicting_codes[:3])
+            reasons_against.append(f"ÖSYM özel şart kodu uyumsuz: {conf_txt}.")
+
+    # 5. Department & include keyword matches
     matched_depts: list[str] = []
     for dept in profile.departments:
         df = tr_fold(dept)
@@ -141,7 +166,6 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
         reasons_for.append(f"Mezuniyet bölümü ilanda geçiyor: {', '.join(matched_depts)}.")
         notes.append(f"Bölüm eşleşmesi: {', '.join(matched_depts)}")
     elif profile.departments and len(job.raw_text) > 500:
-        # Broad keywords inside department name (e.g. "mühendislik", "iktisat")
         tokens = [t for d in profile.departments for t in tr_fold(d).split() if len(t) >= 5]
         partial = [t for t in set(tokens) if t in full_f]
         if partial:
@@ -161,7 +185,7 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
         reasons_for.append(f"Aranan anahtar kelimeler eşleşti: {', '.join(matched_inc[:4])}.")
         notes.append(f"Anahtar kelime: {', '.join(matched_inc[:4])}")
 
-    # 5. KPSS type & minimum score check
+    # 6. KPSS type & minimum score check
     if profile.kpss_scores and kpss_types:
         norm_user_kpss = {
             (k.upper() if k.upper().startswith("KPSS") else "KPSS" + k.upper()): v
@@ -172,7 +196,6 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
         if matching_codes:
             score += 10
             reasons_for.append(f"KPSS puan türü uyumlu: {', '.join(matching_codes)}.")
-            # Check numeric thresholds
             for m in _KPSS_MIN_RE.finditer(full_text):
                 code = "KPSS" + re.sub(r"\s+", "", m.group(1).upper())
                 req_val = float(m.group(2).replace(",", "."))
@@ -186,7 +209,6 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
                         reasons_against.append(f"{code} puanınız ({user_val}) taban şartın ({req_val}) altında.")
                     break
         else:
-            # Check if announcement only asks for a KPSS type the user doesn't have
             score -= 10
             notes.append(f"İlan KPSS türleri ({', '.join(kpss_types[:3])}) profildekilerden farklı")
     elif profile.kpss_scores:
@@ -200,7 +222,7 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
                 score -= 15
                 reasons_against.append(f"KPSS taban puanı ({req_val}) mevcut puanınızdan yüksek görünüyor.")
 
-    # 6. Age check
+    # 7. Age check
     if profile.age is not None:
         m_age = _AGE_LIMIT_RE.search(full_text)
         if m_age:
@@ -213,17 +235,17 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
                 score += 5
                 reasons_for.append(f"{limit_age} yaş şartı sağlanıyor.")
 
-    # 7. City check
+    # 8. City check
     if profile.preferred_cities:
         matched_cities = [c for c in profile.preferred_cities if tr_fold(c) in full_f]
         if matched_cities:
             score += 10
             reasons_for.append(f"Tercih edilen şehir eşleşti: {', '.join(matched_cities)}.")
-        elif job.city:
+        elif job.city and tr_fold(job.city) != "tum turkiye":
             score -= 14
             reasons_against.append(f"İlan şehri ({job.city}) tercih listenizde değil.")
 
-    # 8. Education level mention heuristic
+    # 9. Education level mention heuristic
     if profile.education_level == "lise" and "ortaöğretim" in full_l:
         score += 6
     elif profile.education_level == "onlisans" and ("ön lisans" in full_l or "önlisans" in full_l):
@@ -248,17 +270,15 @@ def run_prefilter(job: JobPosting, profile: UserProfile) -> PrefilterResult:
         notes=notes,
         reasons_for=reasons_for,
         reasons_against=reasons_against,
+        required_documents=required_docs,
+        osym_codes=osym_code_labels,
         extracted_kpss=extracted_kpss,
         extracted_deadline=extracted_deadline,
     )
 
 
 def build_focused_excerpt(job: JobPosting, profile: UserProfile, max_chars: int = 12000) -> str:
-    """Build a compact, high-signal text excerpt for local Ollama context windows.
-
-    Keeps the announcement header & general rules plus paragraphs mentioning the user's
-    departments, keywords, KPSS types, or preferred cities so huge PDFs don't lose key rows.
-    """
+    """Build a compact, high-signal text excerpt for local Ollama context windows."""
     text = (job.raw_text or job.summary or job.title or "").strip()
     if len(text) <= max_chars:
         return text
@@ -278,13 +298,11 @@ def build_focused_excerpt(job: JobPosting, profile: UserProfile, max_chars: int 
         folded = tr_fold(item)
         if len(folded) >= 3:
             search_terms.append(folded)
-            # Also add significant individual words
             for w in folded.split():
                 if len(w) >= 5:
                     search_terms.append(w)
 
-    # Always prioritize eligibility & application paragraphs
-    search_terms.extend(["aranan nitelik", "ozel sart", "basvuru tarih", "kpss", "yasini doldurmamis"])
+    search_terms.extend(["aranan nitelik", "ozel sart", "basvuru tarih", "istenen belge", "kpss", "nitelik kod"])
     unique_terms = list(dict.fromkeys(search_terms))
 
     paragraphs = [p.strip() for p in re.split(r"\n{2,}|\n(?=\[\d+\])", remainder) if p.strip()]

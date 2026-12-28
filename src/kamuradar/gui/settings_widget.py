@@ -1,4 +1,4 @@
-"""Settings tab widget for Ollama model selection, portals, notifications, and systemd timer."""
+"""Settings tab widget for Ollama, portals, OCR, reminders, systemd timer, and mobile REST API/ntfy."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from kamuradar.analyzer.ollama_client import RECOMMENDED_MODELS
 from kamuradar.core.models import AppSettings
+from kamuradar.core.text_utils import is_ocr_available
 from kamuradar.gui.workers import OllamaCheckWorker
 from kamuradar.scrapers.registry import get_all_scrapers
 from kamuradar.services.notifier import DesktopNotifier
@@ -58,7 +59,7 @@ class SettingsWidget(QWidget):
         ollama_form = QFormLayout(ollama_group)
         ollama_form.setSpacing(8)
 
-        self.use_ollama_cb = QCheckBox("Ollama ile derin uygunluk analizi yap")
+        self.use_ollama_cb = QCheckBox("Ollama ile derin uygunluk analizi ve ilan sohbeti kullan")
         self.use_ollama_cb.setChecked(True)
         ollama_form.addRow("", self.use_ollama_cb)
 
@@ -83,8 +84,7 @@ class SettingsWidget(QWidget):
 
         hint = QLabel(
             "Türkçe kamu ilanları için önerilen yerel modeller: "
-            "qwen2.5:7b (hızlı/dengeli), qwen2.5:14b (çok yüksek doğruluk), qwen3:8b, gemma2:9b.\n"
-            "Kurulum komutu: ollama pull qwen2.5:7b"
+            "qwen2.5:7b (hızlı/dengeli), qwen2.5:14b (çok yüksek doğruluk), qwen3:8b, gemma2:9b."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #64748b; font-size: 12px;")
@@ -110,8 +110,8 @@ class SettingsWidget(QWidget):
 
         layout.addWidget(ollama_group)
 
-        # --- Group 2: Sources ---
-        src_group = QGroupBox("Taranacak Kamu İlanı Siteleri")
+        # --- Group 2: Sources & PDF OCR ---
+        src_group = QGroupBox("Taranacak Kamu İlanı Siteleri, Tarih Filtresi ve Türkçe OCR")
         src_layout = QVBoxLayout(src_group)
         src_layout.setSpacing(6)
 
@@ -121,6 +121,22 @@ class SettingsWidget(QWidget):
             cb.setChecked(True)
             self.source_checks[scraper.source_id] = cb
             src_layout.addWidget(cb)
+
+        self.hide_expired_cb = QCheckBox(
+            "Süresi geçen ilanları gizle (yalnızca başvurusu devam eden veya başlamamış ilanları göster)"
+        )
+        self.hide_expired_cb.setChecked(True)
+        src_layout.addWidget(self.hide_expired_cb)
+
+        ocr_ok = is_ocr_available()
+        ocr_note = (
+            "Hazır (tesseract + poppler kurulu)"
+            if ocr_ok
+            else "Opsiyonel — kurmak için: sudo pacman -S tesseract tesseract-data-tur poppler"
+        )
+        self.ocr_cb = QCheckBox(f"Taranmış (görsel) PDF ilanlar için otomatik Türkçe OCR kullan ({ocr_note})")
+        self.ocr_cb.setChecked(True)
+        src_layout.addWidget(self.ocr_cb)
 
         src_opts = QHBoxLayout()
         self.rg_days_spin = QSpinBox()
@@ -141,13 +157,17 @@ class SettingsWidget(QWidget):
         layout.addWidget(src_group)
 
         # --- Group 3: Notifications & Schedule ---
-        notif_group = QGroupBox("Linux Masaüstü Bildirimleri ve Tarama Zamanlayıcısı")
+        notif_group = QGroupBox("COSMIC / Linux Bildirimleri, Hatırlatıcılar ve Zamanlayıcı")
         notif_form = QFormLayout(notif_group)
         notif_form.setSpacing(8)
 
         self.desktop_notif_cb = QCheckBox("Uygun yeni ilan bulunduğunda PC masaüstü bildirimi gönder")
+        self.deadline_rem_cb = QCheckBox(
+            "Favori ve uygun ilanların son başvuru tarihine 3 gün ve 1 gün kala hatırlatma bildirimi gönder"
+        )
         self.tray_cb = QCheckBox("Pencere kapatıldığında sistem tepsisinde arka planda çalışmaya devam et")
         notif_form.addRow("", self.desktop_notif_cb)
+        notif_form.addRow("", self.deadline_rem_cb)
         notif_form.addRow("", self.tray_cb)
 
         verdict_row = QHBoxLayout()
@@ -177,7 +197,6 @@ class SettingsWidget(QWidget):
         interval_row.addStretch()
         notif_form.addRow("Otomatik Tarama:", interval_row)
 
-        # systemd --user timer controls
         sd_row = QHBoxLayout()
         self.systemd_status_lbl = QLabel("Kontrol ediliyor...")
         self.systemd_status_lbl.setStyleSheet("color: #94a3b8;")
@@ -191,6 +210,41 @@ class SettingsWidget(QWidget):
         notif_form.addRow("CachyOS Arka Plan Servisi:", sd_row)
 
         layout.addWidget(notif_group)
+
+        # --- Group 4: Mobile App REST API & ntfy Push ---
+        api_group = QGroupBox("Mobil Uygulama Hazırlığı (Yerel REST API & ntfy Push)")
+        api_form = QFormLayout(api_group)
+        api_form.setSpacing(8)
+
+        self.ntfy_url_edit = QLineEdit()
+        self.ntfy_url_edit.setPlaceholderText("İsteğe bağlı: https://ntfy.sh/benim-gizli-kamuradar-kanalim")
+        api_form.addRow("ntfy Push Adresi:", self.ntfy_url_edit)
+
+        api_row = QHBoxLayout()
+        self.api_host_edit = QLineEdit("127.0.0.1")
+        self.api_host_edit.setMaximumWidth(160)
+        self.api_port_spin = QSpinBox()
+        self.api_port_spin.setRange(1024, 65535)
+        self.api_port_spin.setValue(8765)
+        self.api_token_edit = QLineEdit()
+        self.api_token_edit.setPlaceholderText("İsteğe bağlı Bearer token (Tailscale/LAN için önerilir)")
+        api_row.addWidget(QLabel("Host:"))
+        api_row.addWidget(self.api_host_edit)
+        api_row.addWidget(QLabel("Port:"))
+        api_row.addWidget(self.api_port_spin)
+        api_row.addWidget(QLabel("Token:"))
+        api_row.addWidget(self.api_token_edit, 1)
+        api_form.addRow("Yerel API:", api_row)
+
+        api_hint = QLabel(
+            "Mobil uygulamaya veri sağlamak için terminalde `kamuradar serve --host 0.0.0.0` çalıştırabilirsin. "
+            "Uç noktalar: GET /api/jobs, GET /api/jobs/<id>, PATCH /api/jobs/<id>, POST /api/jobs/<id>/ask, GET /api/export/calendar.ics"
+        )
+        api_hint.setWordWrap(True)
+        api_hint.setStyleSheet("color: #64748b; font-size: 12px;")
+        api_form.addRow("", api_hint)
+
+        layout.addWidget(api_group)
         layout.addStretch()
 
         scroll.setWidget(content)
@@ -215,14 +269,22 @@ class SettingsWidget(QWidget):
         for src_id, cb in self.source_checks.items():
             cb.setChecked(src_id in enabled)
 
+        self.hide_expired_cb.setChecked(settings.hide_expired)
+        self.ocr_cb.setChecked(settings.enable_pdf_ocr)
         self.rg_days_spin.setValue(settings.resmi_gazete_days)
         self.max_per_src_spin.setValue(settings.max_jobs_per_source)
         self.desktop_notif_cb.setChecked(settings.desktop_notifications)
+        self.deadline_rem_cb.setChecked(settings.deadline_reminders)
         self.tray_cb.setChecked(settings.minimize_to_tray)
         self.notify_uygun_cb.setChecked("uygun" in settings.notify_verdicts)
         self.notify_kismen_cb.setChecked("kismen_uygun" in settings.notify_verdicts)
         self.min_score_spin.setValue(settings.min_notify_score)
         self.interval_spin.setValue(settings.scan_interval_minutes)
+
+        self.ntfy_url_edit.setText(settings.ntfy_url)
+        self.api_host_edit.setText(settings.api_host or "127.0.0.1")
+        self.api_port_spin.setValue(int(settings.api_port or 8765))
+        self.api_token_edit.setText(settings.api_token)
 
     def build_settings(self) -> AppSettings:
         verdicts: list[str] = []
@@ -245,8 +307,15 @@ class SettingsWidget(QWidget):
             notify_verdicts=verdicts or ["uygun"],
             min_notify_score=self.min_score_spin.value(),
             desktop_notifications=self.desktop_notif_cb.isChecked(),
+            deadline_reminders=self.deadline_rem_cb.isChecked(),
+            hide_expired=self.hide_expired_cb.isChecked(),
+            enable_pdf_ocr=self.ocr_cb.isChecked(),
             minimize_to_tray=self.tray_cb.isChecked(),
             max_jobs_per_source=self.max_per_src_spin.value(),
+            ntfy_url=self.ntfy_url_edit.text().strip(),
+            api_host=self.api_host_edit.text().strip() or "127.0.0.1",
+            api_port=self.api_port_spin.value(),
+            api_token=self.api_token_edit.text().strip(),
         )
 
     def check_ollama_now(self) -> None:
@@ -275,9 +344,9 @@ class SettingsWidget(QWidget):
         self.ollama_status_changed.emit(bool(ok and models), msg)
 
     def _send_test_notification(self) -> None:
-        ok = DesktopNotifier().send(
+        ok = DesktopNotifier(ntfy_url=self.ntfy_url_edit.text().strip()).send(
             "KamuRadar • Test Bildirimi",
-            "Linux masaüstü bildirimleri aktif! Uygun bir kamu ilanı bulunduğunda bu şekilde haber alacaksın.",
+            "COSMIC / Linux masaüstü bildirimleri aktif! Uygun bir kamu ilanı bulunduğunda bu şekilde haber alacaksın.",
         )
         if ok:
             self.systemd_status_lbl.setText("Test bildirimi gönderildi.")

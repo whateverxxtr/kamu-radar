@@ -1,7 +1,8 @@
-"""Main Qt6 desktop window for KamuRadar."""
+"""Main Qt6 desktop window for KamuRadar (CachyOS COSMIC Wayland + Ollama ready)."""
 
 from __future__ import annotations
 
+from datetime import date
 import html
 
 from PySide6.QtCore import Qt, QTimer, QUrl
@@ -9,12 +10,16 @@ from PySide6.QtGui import QAction, QBrush, QCloseEvent, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -33,6 +38,7 @@ from PySide6.QtWidgets import (
 from kamuradar import __app_name__, __version__
 from kamuradar.core.database import Database
 from kamuradar.core.models import (
+    APPLICATION_STAGES,
     JOB_CATEGORIES,
     USER_STATUS_LABELS,
     VERDICT_LABELS,
@@ -41,13 +47,20 @@ from kamuradar.core.models import (
     ScanSummary,
     UserProfile,
 )
+from kamuradar.core.text_utils import days_until_deadline, parse_turkish_date
 from kamuradar.gui.icons import create_app_icon
 from kamuradar.gui.profile_widget import ProfileWidget
 from kamuradar.gui.settings_widget import SettingsWidget
 from kamuradar.gui.theme import DARK_STYLESHEET, VERDICT_COLORS
 from kamuradar.gui.tray import TrayController
-from kamuradar.gui.workers import ReanalyzeAllWorker, ReanalyzeJobWorker, ScanWorker
+from kamuradar.gui.workers import (
+    JobChatWorker,
+    ReanalyzeAllWorker,
+    ReanalyzeJobWorker,
+    ScanWorker,
+)
 from kamuradar.scrapers.registry import get_all_scrapers
+from kamuradar.services.exporter import export_jobs_to_csv, export_jobs_to_ics
 
 
 CATEGORY_MAP = dict(JOB_CATEGORIES)
@@ -61,14 +74,17 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._current_jobs: list[JobWithAnalysis] = []
         self._selected_job_id: int | None = None
+        self._chat_histories: dict[int, list[dict[str, str]]] = {}
+
         self._scan_worker: ScanWorker | None = None
         self._reanalyze_job_worker: ReanalyzeJobWorker | None = None
         self._reanalyze_all_worker: ReanalyzeAllWorker | None = None
+        self._chat_worker: JobChatWorker | None = None
 
         self.setWindowTitle(f"{__app_name__} v{__version__} — Kamu İlanları AI Takipçisi")
         self.setWindowIcon(create_app_icon())
-        self.resize(1340, 820)
-        self.setMinimumSize(1020, 640)
+        self.resize(1380, 850)
+        self.setMinimumSize(1040, 660)
 
         self._build_ui()
         self._setup_shortcuts()
@@ -95,16 +111,15 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(1)
         app_lbl = QLabel("KamuRadar")
         app_lbl.setStyleSheet("font-size: 20px; font-weight: 800; color: #f8fafc;")
-        sub_lbl = QLabel("Türkiye Kamu İlanları • Yerel Ollama Uygunluk Analizi")
+        sub_lbl = QLabel("Türkiye Kamu İlanları • Yerel Ollama AI • ÖSYM / OCR / Takip")
         sub_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
         title_col.addWidget(app_lbl)
         title_col.addWidget(sub_lbl)
         header.addLayout(title_col)
 
-        header.addSpacing(12)
+        header.addSpacing(10)
 
-        # Stat pills
-        self.stat_total = self._make_stat_card("Toplam", "0", "#cbd5e1")
+        self.stat_total = self._make_stat_card("Aktif", "0", "#cbd5e1")
         self.stat_uygun = self._make_stat_card("Uygun", "0", "#22c55e")
         self.stat_kismen = self._make_stat_card("Kısmen", "0", "#f59e0b")
         self.stat_favori = self._make_stat_card("Favori", "0", "#38bdf8")
@@ -120,7 +135,7 @@ class MainWindow(QMainWindow):
         )
         header.addWidget(self.ollama_pill)
 
-        self.reanalyze_all_btn = QPushButton("Tümünü Yeniden Analiz Et")
+        self.reanalyze_all_btn = QPushButton("Tümünü Analiz Et")
         self.reanalyze_all_btn.clicked.connect(self.start_reanalyze_all)
         header.addWidget(self.reanalyze_all_btn)
 
@@ -131,7 +146,7 @@ class MainWindow(QMainWindow):
 
         root.addLayout(header)
 
-        # Onboarding banner if profile isn't configured yet
+        # Onboarding banner
         self.onboarding_bar = QFrame()
         self.onboarding_bar.setStyleSheet(
             "QFrame { background-color: #172554; border: 1px solid #1d4ed8; border-radius: 8px; padding: 6px 10px; }"
@@ -166,7 +181,6 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
 
-        # Status bar with live progress indicator
         sb = QStatusBar()
         self.status_lbl = QLabel("Hazır.")
         self.progress_bar = QProgressBar()
@@ -201,12 +215,12 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
 
-        # Filter bar
+        # Row 1: Filter bar
         flt = QHBoxLayout()
         flt.setSpacing(8)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Kurum, unvan, şehir veya metin içinde ara...")
+        self.search_edit.setPlaceholderText("Kurum, unvan, şehir, ÖSYM kodu veya metin ara...")
         self.search_edit.textChanged.connect(self.refresh_jobs_table)
         flt.addWidget(self.search_edit, 2)
 
@@ -246,10 +260,30 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(flt)
 
-        # Splitter: table on left, AI detail panel on right
+        # Row 2: Active-only checkbox + export actions
+        sub_bar = QHBoxLayout()
+        sub_bar.setSpacing(10)
+
+        self.active_only_cb = QCheckBox("Süresi Geçenleri Gizle (devam eden ve başlamamış ilanlar)")
+        self.active_only_cb.setChecked(True)
+        self.active_only_cb.stateChanged.connect(self._on_active_only_toggled)
+        sub_bar.addWidget(self.active_only_cb)
+
+        sub_bar.addStretch()
+
+        self.export_ics_btn = QPushButton("Takvime Aktar (.ics)")
+        self.export_ics_btn.clicked.connect(self._export_ics)
+        sub_bar.addWidget(self.export_ics_btn)
+
+        self.export_csv_btn = QPushButton("Excel / CSV Aktar")
+        self.export_csv_btn.clicked.connect(self._export_csv)
+        sub_bar.addWidget(self.export_csv_btn)
+
+        layout.addLayout(sub_bar)
+
+        # Splitter: table on left, 4-tab detail pane on right
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        # Left: Jobs table
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["Uygunluk", "Skor", "Kurum / İlan Başlığı", "Kadro", "Son Başvuru", "Durum"]
@@ -274,13 +308,12 @@ class MainWindow(QMainWindow):
         self.table.cellDoubleClicked.connect(lambda _r, _c: self._open_selected_url())
         splitter.addWidget(self.table)
 
-        # Right: Detail & AI Report pane
+        # Right: Detail & AI Report + Checklist + Job Chat + Raw Text
         detail_box = QWidget()
         detail_lay = QVBoxLayout(detail_box)
         detail_lay.setContentsMargins(6, 0, 0, 0)
         detail_lay.setSpacing(8)
 
-        # Action toolbar for selected job
         act_row = QHBoxLayout()
         act_row.setSpacing(6)
         self.open_url_btn = QPushButton("İlanı Aç")
@@ -306,28 +339,130 @@ class MainWindow(QMainWindow):
         detail_lay.addLayout(act_row)
 
         self.detail_tabs = QTabWidget()
+
+        # Sub-tab 1: AI Eligibility Report
         self.report_browser = QTextBrowser()
         self.report_browser.setOpenExternalLinks(True)
         self.report_browser.setHtml(
             "<div style='color:#94a3b8; padding: 20px;'>"
             "<h3>İlan Seçilmedi</h3>"
-            "<p>Soldaki listeden bir kamu ilanı seçerek Ollama uygunluk raporunu ve detaylarını inceleyebilirsin.</p>"
-            "<p>İlk kez açıyorsan üstteki <b>Şimdi Tara</b> butonuna basarak güncel kamu ilanlarını çekebilirsin.</p>"
+            "<p>Soldaki listeden bir kamu ilanı seçerek Ollama uygunluk raporunu, ÖSYM kodlarını, "
+            "evrak kontrol listesini inceleyebilir ve ilan hakkında soru sorabilirsin.</p>"
             "</div>"
         )
+        self.detail_tabs.addTab(self.report_browser, "AI Raporu")
 
+        # Sub-tab 2: Application & Document Checklist
+        self.tracking_tab = self._build_tracking_tab()
+        self.detail_tabs.addTab(self.tracking_tab, "Evrak && Takip")
+
+        # Sub-tab 3: Interactive Job Chat ("Bu İlana Sor")
+        self.chat_tab = self._build_chat_tab()
+        self.detail_tabs.addTab(self.chat_tab, "İlana Sor (AI)")
+
+        # Sub-tab 4: Full Raw Text / PDF
         self.raw_text_view = QPlainTextEdit()
         self.raw_text_view.setReadOnly(True)
-        self.raw_text_view.setPlaceholderText("Seçili ilanın tam metni / PDF içeriği burada görünür.")
+        self.raw_text_view.setPlaceholderText("Seçili ilanın tam metni / PDF / OCR içeriği burada görünür.")
+        self.detail_tabs.addTab(self.raw_text_view, "Tam Metin / PDF")
 
-        self.detail_tabs.addTab(self.report_browser, "AI Uygunluk Raporu")
-        self.detail_tabs.addTab(self.raw_text_view, "Tam İlan Metni / PDF")
         detail_lay.addWidget(self.detail_tabs, 1)
 
         splitter.addWidget(detail_box)
-        splitter.setSizes([760, 540])
+        splitter.setSizes([770, 560])
         layout.addWidget(splitter, 1)
         return tab
+
+    def _build_tracking_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        stage_row = QHBoxLayout()
+        stage_row.addWidget(QLabel("Başvuru Aşaması:"))
+        self.stage_combo = QComboBox()
+        for code, label in APPLICATION_STAGES:
+            self.stage_combo.addItem(label, code)
+        stage_row.addWidget(self.stage_combo, 1)
+        lay.addLayout(stage_row)
+
+        lay.addWidget(QLabel("Gerekli Evrak Kontrol Listesi (tikleyip kaydet):"))
+        self.checklist_widget = QListWidget()
+        self.checklist_widget.setStyleSheet(
+            "QListWidget { background-color: #0e131d; border: 1px solid #263044; border-radius: 6px; padding: 4px; }"
+            "QListWidget::item { padding: 5px; }"
+        )
+        lay.addWidget(self.checklist_widget, 2)
+
+        add_row = QHBoxLayout()
+        self.new_doc_edit = QLineEdit()
+        self.new_doc_edit.setPlaceholderText("Yeni evrak veya yapılacak madde ekle...")
+        self.add_doc_btn = QPushButton("Ekle")
+        self.add_doc_btn.clicked.connect(self._add_checklist_item)
+        self.del_doc_btn = QPushButton("Seçiliyi Sil")
+        self.del_doc_btn.clicked.connect(self._remove_checklist_item)
+        add_row.addWidget(self.new_doc_edit, 1)
+        add_row.addWidget(self.add_doc_btn)
+        add_row.addWidget(self.del_doc_btn)
+        lay.addLayout(add_row)
+
+        lay.addWidget(QLabel("Kişisel Notlar (sınav tarihi, evrak teslim adresi, hatırlatmalar):"))
+        self.user_notes_edit = QPlainTextEdit()
+        self.user_notes_edit.setMaximumHeight(110)
+        lay.addWidget(self.user_notes_edit, 1)
+
+        save_row = QHBoxLayout()
+        save_row.addStretch()
+        self.save_tracking_btn = QPushButton("Evrak Listesi ve Notları Kaydet")
+        self.save_tracking_btn.setObjectName("successBtn")
+        self.save_tracking_btn.clicked.connect(self._save_selected_tracking)
+        save_row.addWidget(self.save_tracking_btn)
+        lay.addLayout(save_row)
+        return w
+
+    def _build_chat_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(6)
+        for label, prompt in (
+            ("Mülakat var mı?", "Bu ilanda yazılı veya sözlü mülakat var mı? Puanlama nasıl yapılıyor?"),
+            ("İstenen belgeler?", "Başvuru için hangi belgeler isteniyor ve nereye teslim edilecek?"),
+            ("Maaş / haklar?", "İlanda maaş katsayısı, brüt ücret veya özlük hakları belirtilmiş mi?"),
+            ("Nasıl başvurulur?", "Başvuru tarihleri ve başvuru yöntemi (e-Devlet / şahsen / posta) nedir?"),
+        ):
+            btn = QPushButton(label)
+            btn.setStyleSheet("padding: 4px 8px; font-size: 12px;")
+            btn.clicked.connect(lambda _checked=False, q=prompt: self._ask_job_question(q))
+            quick_row.addWidget(btn)
+        lay.addLayout(quick_row)
+
+        self.chat_browser = QTextBrowser()
+        self.chat_browser.setHtml(
+            "<div style='color:#94a3b8; padding:12px;'>"
+            "Seçili ilan (veya 20 sayfalık PDF) hakkında yerel Ollama modeline doğrudan soru sorabilirsin."
+            "</div>"
+        )
+        lay.addWidget(self.chat_browser, 1)
+
+        input_row = QHBoxLayout()
+        self.chat_input = QLineEdit()
+        self.chat_input.setPlaceholderText("Bu ilan hakkında soru sor (ör: 'Yaş şartı hangi tarihe göre hesaplanıyor?')")
+        self.chat_input.returnPressed.connect(lambda: self._ask_job_question())
+        self.chat_send_btn = QPushButton("Sor")
+        self.chat_send_btn.setObjectName("primaryBtn")
+        self.chat_send_btn.clicked.connect(lambda: self._ask_job_question())
+        self.chat_clear_btn = QPushButton("Temizle")
+        self.chat_clear_btn.clicked.connect(self._clear_job_chat)
+        input_row.addWidget(self.chat_input, 1)
+        input_row.addWidget(self.chat_send_btn)
+        input_row.addWidget(self.chat_clear_btn)
+        lay.addLayout(input_row)
+        return w
 
     def _setup_shortcuts(self) -> None:
         quit_act = QAction("Çıkış", self)
@@ -361,6 +496,9 @@ class MainWindow(QMainWindow):
         settings = self.db.get_settings()
         self.profile_widget.load_profile(profile)
         self.settings_widget.load_settings(settings)
+        self.active_only_cb.blockSignals(True)
+        self.active_only_cb.setChecked(settings.hide_expired)
+        self.active_only_cb.blockSignals(False)
         self.onboarding_bar.setVisible(not profile.is_configured())
         self.refresh_stats()
         self.refresh_jobs_table()
@@ -375,8 +513,17 @@ class MainWindow(QMainWindow):
 
     # --- Data & Refresh ---
 
+    def _on_active_only_toggled(self) -> None:
+        settings = self.db.get_settings()
+        settings.hide_expired = self.active_only_cb.isChecked()
+        self.db.save_settings(settings)
+        self.settings_widget.load_settings(settings)
+        self.refresh_stats()
+        self.refresh_jobs_table()
+
     def refresh_stats(self) -> None:
-        stats = self.db.get_stats()
+        active_only = self.active_only_cb.isChecked()
+        stats = self.db.get_stats(active_only=active_only)
         self.stat_total.val_label.setText(str(stats["total"]))  # type: ignore[attr-defined]
         self.stat_uygun.val_label.setText(str(stats["uygun"]))  # type: ignore[attr-defined]
         self.stat_kismen.val_label.setText(str(stats["kismen_uygun"]))  # type: ignore[attr-defined]
@@ -390,6 +537,7 @@ class MainWindow(QMainWindow):
         status_val = str(self.status_filter.currentData() or "active")
         include_hidden = status_val == "gizli"
         user_status = None if status_val == "active" else status_val
+        active_only = self.active_only_cb.isChecked()
         search = self.search_edit.text().strip()
 
         items = self.db.list_jobs(
@@ -398,10 +546,12 @@ class MainWindow(QMainWindow):
             source=source,
             user_status=user_status,
             include_hidden=include_hidden,
+            active_only=active_only,
             search=search,
             limit=300,
         )
         self._current_jobs = items
+        today = date.today()
 
         self.table.blockSignals(True)
         self.table.setRowCount(len(items))
@@ -432,9 +582,11 @@ class MainWindow(QMainWindow):
             it_cat = QTableWidgetItem(CATEGORY_MAP.get(job.category, job.category))
             it_cat.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            deadline_txt = job.deadline or (ana.extracted_deadline if ana else "") or "-"
+            deadline_txt, deadline_color = self._format_deadline_cell(job, ana, today)
             it_dead = QTableWidgetItem(deadline_txt)
             it_dead.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if deadline_color:
+                it_dead.setForeground(QBrush(QColor(deadline_color)))
 
             st_label = USER_STATUS_LABELS.get(job.user_status, job.user_status)
             it_status = QTableWidgetItem(st_label)
@@ -461,6 +613,25 @@ class MainWindow(QMainWindow):
             self._selected_job_id = None
             self._set_detail_buttons_enabled(False)
 
+    @staticmethod
+    def _format_deadline_cell(job, ana, today: date) -> tuple[str, str]:
+        raw_disp = job.deadline or (ana.extracted_deadline if ana else "") or job.deadline_iso
+        if not raw_disp:
+            return "-", ""
+        rem = days_until_deadline(job.deadline_iso or raw_disp, today=today)
+        start_dt = parse_turkish_date(job.application_start) if job.application_start else None
+        if start_dt and start_dt > today:
+            return f"{raw_disp} (Başlamadı)", "#38bdf8"
+        if rem is None:
+            return raw_disp, ""
+        if rem < 0:
+            return f"{raw_disp} (Geçti)", "#ef4444"
+        if rem == 0:
+            return f"{raw_disp} (Bugün!)", "#ef4444"
+        if rem <= 3:
+            return f"{raw_disp} ({rem}g)", "#f59e0b"
+        return f"{raw_disp} ({rem}g)", "#cbd5e1"
+
     def _on_table_selection_changed(self) -> None:
         rows = self.table.selectionModel().selectedRows()
         if not rows:
@@ -472,7 +643,15 @@ class MainWindow(QMainWindow):
             self._render_job_detail(item)
 
     def _set_detail_buttons_enabled(self, enabled: bool) -> None:
-        for b in (self.open_url_btn, self.fav_btn, self.applied_btn, self.hide_btn, self.reanalyze_one_btn):
+        for b in (
+            self.open_url_btn,
+            self.fav_btn,
+            self.applied_btn,
+            self.hide_btn,
+            self.reanalyze_one_btn,
+            self.save_tracking_btn,
+            self.chat_send_btn,
+        ):
             b.setEnabled(enabled)
 
     def _render_job_detail(self, item: JobWithAnalysis) -> None:
@@ -507,6 +686,20 @@ class MainWindow(QMainWindow):
                 for p in ana.matched_positions
             )
             positions_html = f"<h4 style='color:#38bdf8; margin:12px 0 4px 0;'>Eşleşen Pozisyonlar</h4><div>{pills}</div>"
+
+        osym_html = ""
+        if ana and ana.osym_codes:
+            osym_html = (
+                "<h4 style='color:#a78bfa; margin:12px 0 4px 0;'>Tespit Edilen ÖSYM Nitelik Kodları</h4>"
+                + bullet_list(ana.osym_codes[:10], "#ddd6fe", "")
+            )
+
+        docs_html = ""
+        if ana and ana.required_documents:
+            docs_html = (
+                "<h4 style='color:#38bdf8; margin:12px 0 4px 0;'>Gerekli Belgeler (Evrak & Takip sekmesine aktarıldı)</h4>"
+                + bullet_list(ana.required_documents[:10], "#bae6fd", "")
+            )
 
         notes_html = ""
         if ana and ana.prefilter_notes:
@@ -559,6 +752,8 @@ class MainWindow(QMainWindow):
             <h4 style="color:#f59e0b; margin:12px 0 4px 0;">Eksik / Dikkat Edilmesi Gereken Şartlar</h4>
             {bullet_list(ana.reasons_against if ana else [], "#fde68a", "Engelleyici şart tespit edilmedi.")}
 
+            {osym_html}
+            {docs_html}
             {notes_html}
 
             <p style="margin-top:14px; font-size:12px;">
@@ -569,7 +764,177 @@ class MainWindow(QMainWindow):
         self.report_browser.setHtml(report_html)
         self.raw_text_view.setPlainText(job.raw_text or job.summary or "")
 
-    # --- Actions & Workers ---
+        # Populate Evrak & Takip tab
+        st_idx = self.stage_combo.findData(job.application_stage)
+        if st_idx >= 0:
+            self.stage_combo.setCurrentIndex(st_idx)
+
+        self.checklist_widget.clear()
+        checklist_items = job.checklist or [
+            {"text": d, "done": False} for d in (ana.required_documents if ana else [])
+        ]
+        for entry in checklist_items:
+            li = QListWidgetItem(str(entry.get("text") or ""))
+            li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            li.setCheckState(
+                Qt.CheckState.Checked if entry.get("done") else Qt.CheckState.Unchecked
+            )
+            self.checklist_widget.addItem(li)
+
+        self.user_notes_edit.setPlainText(job.user_notes or "")
+
+        # Render chat transcript for this job
+        self._render_chat_transcript()
+
+    # --- Checklist & Tracking Handlers ---
+
+    def _add_checklist_item(self) -> None:
+        text = self.new_doc_edit.text().strip()
+        if not text:
+            return
+        li = QListWidgetItem(text)
+        li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        li.setCheckState(Qt.CheckState.Unchecked)
+        self.checklist_widget.addItem(li)
+        self.new_doc_edit.clear()
+
+    def _remove_checklist_item(self) -> None:
+        row = self.checklist_widget.currentRow()
+        if row >= 0:
+            self.checklist_widget.takeItem(row)
+
+    def _save_selected_tracking(self) -> None:
+        if self._selected_job_id is None:
+            return
+        checklist = []
+        for idx in range(self.checklist_widget.count()):
+            li = self.checklist_widget.item(idx)
+            checklist.append(
+                {"text": li.text(), "done": li.checkState() == Qt.CheckState.Checked}
+            )
+        stage = str(self.stage_combo.currentData() or "hazirlik")
+        notes = self.user_notes_edit.toPlainText().strip()
+        self.db.update_job_tracking(
+            self._selected_job_id,
+            application_stage=stage,
+            user_notes=notes,
+            checklist=checklist,
+        )
+        self.status_lbl.setText("Evrak kontrol listesi, aşama ve notlar kaydedildi.")
+        self.refresh_jobs_table()
+
+    # --- Interactive Job Chat ("İlana Sor") ---
+
+    def _render_chat_transcript(self) -> None:
+        if self._selected_job_id is None:
+            return
+        history = self._chat_histories.get(self._selected_job_id, [])
+        if not history:
+            self.chat_browser.setHtml(
+                "<div style='color:#94a3b8; padding:12px;'>"
+                "Yukarıdaki hazır sorulardan birine tıkla veya aşağıya kendi sorunu yaz — "
+                "yerel Ollama modeli seçili ilanın tüm metnine göre yanıtlasın."
+                "</div>"
+            )
+            return
+        blocks: list[str] = []
+        for msg in history:
+            role = msg["role"]
+            content = html.escape(msg["content"]).replace("\n", "<br/>")
+            if role == "user":
+                blocks.append(
+                    f"<div style='background:#1e3a5f; color:#f8fafc; padding:8px 10px; "
+                    f"border-radius:8px; margin-bottom:8px;'><b>Sen:</b> {content}</div>"
+                )
+            else:
+                blocks.append(
+                    f"<div style='background:#171f2f; border:1px solid #263248; color:#e2e8f0; "
+                    f"padding:8px 10px; border-radius:8px; margin-bottom:10px;'>"
+                    f"<b style='color:#38bdf8;'>Ollama:</b><br/>{content}</div>"
+                )
+        self.chat_browser.setHtml("".join(blocks))
+        sb = self.chat_browser.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _ask_job_question(self, preset_question: str | None = None) -> None:
+        if self._selected_job_id is None:
+            return
+        if self._chat_worker and self._chat_worker.isRunning():
+            return
+        question = (preset_question if preset_question is not None else self.chat_input.text()).strip()
+        if not question:
+            return
+        self.chat_input.clear()
+        history = self._chat_histories.setdefault(self._selected_job_id, [])
+        history.append({"role": "user", "content": question})
+        self._render_chat_transcript()
+
+        self.chat_send_btn.setEnabled(False)
+        self.progress_bar.setVisible(True)
+        self.status_lbl.setText("Ollama ilanı inceleyip yanıt hazırlıyor...")
+        self._chat_worker = JobChatWorker(
+            str(self.db.db_path), self._selected_job_id, question, history[:-1]
+        )
+        self._chat_worker.answered.connect(self._on_chat_answered)
+        self._chat_worker.failed.connect(self._on_chat_failed)
+        self._chat_worker.start()
+
+    def _on_chat_answered(self, job_id: int, _question: str, answer: str) -> None:
+        self.chat_send_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.status_lbl.setText("Ollama yanıtladı.")
+        self._chat_histories.setdefault(job_id, []).append({"role": "assistant", "content": answer})
+        if job_id == self._selected_job_id:
+            self._render_chat_transcript()
+
+    def _on_chat_failed(self, err: str) -> None:
+        self.chat_send_btn.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.status_lbl.setText(f"Sohbet hatası: {err}")
+        if self._selected_job_id is not None:
+            self._chat_histories.setdefault(self._selected_job_id, []).append(
+                {"role": "assistant", "content": f"Hata: {err}"}
+            )
+            self._render_chat_transcript()
+
+    def _clear_job_chat(self) -> None:
+        if self._selected_job_id is not None:
+            self._chat_histories.pop(self._selected_job_id, None)
+            self._render_chat_transcript()
+
+    # --- Exporters (.ics / .csv) ---
+
+    def _export_ics(self) -> None:
+        if not self._current_jobs:
+            QMessageBox.information(self, "Takvim Aktarımı", "Dışa aktarılacak aktif ilan bulunamadı.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Son Başvuru Tarihlerini Takvime Aktar (.ics)",
+            "kamuradar-ilanlar.ics",
+            "iCalendar (*.ics)",
+        )
+        if not path:
+            return
+        count = export_jobs_to_ics(self._current_jobs, path)
+        self.status_lbl.setText(f"{count} ilan takvim dosyasına aktarıldı: {path}")
+
+    def _export_csv(self) -> None:
+        if not self._current_jobs:
+            QMessageBox.information(self, "CSV Aktarımı", "Dışa aktarılacak aktif ilan bulunamadı.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "İlan Listesini CSV Olarak Kaydet",
+            "kamuradar-ilanlar.csv",
+            "CSV Dosyası (*.csv)",
+        )
+        if not path:
+            return
+        count = export_jobs_to_csv(self._current_jobs, path)
+        self.status_lbl.setText(f"{count} ilan CSV dosyasına aktarıldı: {path}")
+
+    # --- Scan / Analysis Workers ---
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
         self.scan_btn.setEnabled(not busy)
@@ -593,12 +958,14 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         errors = [f"{sr.source_name}: {sr.error}" for sr in summary.source_results if not sr.ok]
         msg = (
-            f"Tarama tamamlandı: {summary.total_fetched} ilan çekildi "
-            f"({summary.total_new} yeni), {summary.analyzed_count} analiz edildi, "
+            f"Tarama tamamlandı: {summary.total_fetched} aktif ilan çekildi "
+            f"({summary.total_new} yeni), {summary.analyzed_count} analiz, "
             f"{summary.eligible_count} uygun."
         )
+        if summary.reminded_count:
+            msg += f" | {summary.reminded_count} son başvuru hatırlatması"
         if errors:
-            msg += f" | Uyarı ({len(errors)} kaynak): {errors[0][:90]}"
+            msg += f" | Uyarı ({len(errors)} kaynak): {errors[0][:80]}"
         self.status_lbl.setText(msg)
         self.refresh_stats()
         self.refresh_jobs_table()
@@ -606,7 +973,7 @@ class MainWindow(QMainWindow):
     def start_reanalyze_all(self) -> None:
         if self._reanalyze_all_worker and self._reanalyze_all_worker.isRunning():
             return
-        self._set_busy(True, "Kayıtlı ilanlar güncel profille yeniden analiz ediliyor...")
+        self._set_busy(True, "Aktif ilanlar güncel profille yeniden analiz ediliyor...")
         self._reanalyze_all_worker = ReanalyzeAllWorker(str(self.db.db_path))
         self._reanalyze_all_worker.progress_changed.connect(self.status_lbl.setText)
         self._reanalyze_all_worker.finished_all.connect(self._on_reanalyze_all_finished)
@@ -671,8 +1038,13 @@ class MainWindow(QMainWindow):
 
     def _on_settings_saved(self, settings: AppSettings) -> None:
         self.db.save_settings(settings)
+        self.active_only_cb.blockSignals(True)
+        self.active_only_cb.setChecked(settings.hide_expired)
+        self.active_only_cb.blockSignals(False)
         self._apply_timer_interval()
         self.status_lbl.setText("Ayarlar kaydedildi.")
+        self.refresh_stats()
+        self.refresh_jobs_table()
         self.settings_widget.check_ollama_now()
 
     def _on_ollama_status_changed(self, ready: bool, msg: str) -> None:
@@ -724,6 +1096,7 @@ class MainWindow(QMainWindow):
             self._scan_worker,
             self._reanalyze_job_worker,
             self._reanalyze_all_worker,
+            self._chat_worker,
             getattr(self.settings_widget, "_ollama_worker", None),
         ]
         for worker in workers:
@@ -750,7 +1123,6 @@ def run_gui(db_path: str | None = None, *, start_minimized: bool = False) -> int
     app.setDesktopFileName("kamuradar")
     app.setStyleSheet(DARK_STYLESHEET)
 
-    # Single-instance guard: clicking KamuRadar in COSMIC Launcher/Dock raises existing window
     server_name = "kamuradar-single-instance"
     probe = QLocalSocket()
     probe.connectToServer(server_name)

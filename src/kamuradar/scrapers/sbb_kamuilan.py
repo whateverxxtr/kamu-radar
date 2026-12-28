@@ -13,6 +13,8 @@ from kamuradar.core.text_utils import (
     clean_whitespace,
     extract_deadline_hint,
     extract_text_from_pdf_bytes,
+    is_deadline_active,
+    normalize_deadline_iso,
 )
 from kamuradar.scrapers.base import BaseScraper, ProgressCallback, build_http_client
 
@@ -56,7 +58,9 @@ class SbbKamuIlanScraper(BaseScraper):
                 try:
                     det_resp = client.get(detail_url)
                     if det_resp.status_code == 200:
-                        parsed = self._parse_detail_page(client, det_resp.text, detail_url)
+                        parsed = self._parse_detail_page(
+                            client, det_resp.text, detail_url, enable_ocr=settings.enable_pdf_ocr
+                        )
                         if parsed["text"]:
                             raw_text = parsed["text"]
                         pdf_urls = parsed["pdf_urls"]
@@ -64,6 +68,9 @@ class SbbKamuIlanScraper(BaseScraper):
                     pass
 
                 deadline = entry["deadline"] or extract_deadline_hint(raw_text)
+                deadline_iso = normalize_deadline_iso(deadline)
+                if settings.hide_expired and not is_deadline_active(deadline_iso):
+                    continue
                 category = classify_job_category(entry["title"], entry["category_hint"], raw_text)
 
                 postings.append(
@@ -77,6 +84,7 @@ class SbbKamuIlanScraper(BaseScraper):
                         city="",
                         published_at="",
                         deadline=deadline,
+                        deadline_iso=deadline_iso,
                         summary=raw_text[:350],
                         raw_text=raw_text,
                         pdf_urls=pdf_urls,
@@ -156,7 +164,9 @@ class SbbKamuIlanScraper(BaseScraper):
             return m.group(1).strip(), m.group(2).strip()
         return "", text
 
-    def _parse_detail_page(self, client, html_text: str, base_url: str) -> dict:
+    def _parse_detail_page(
+        self, client, html_text: str, base_url: str, *, enable_ocr: bool = True
+    ) -> dict:
         soup = BeautifulSoup(html_text, "lxml")
         pdf_urls: list[str] = []
         for tag in soup.find_all(["a", "iframe", "embed", "object"]):
@@ -177,7 +187,7 @@ class SbbKamuIlanScraper(BaseScraper):
             try:
                 r = client.get(pdf_url)
                 if r.status_code == 200 and r.content.startswith(b"%PDF"):
-                    extracted = extract_text_from_pdf_bytes(r.content)
+                    extracted = extract_text_from_pdf_bytes(r.content, enable_ocr=enable_ocr)
                     if extracted:
                         pdf_texts.append(extracted)
             except Exception:

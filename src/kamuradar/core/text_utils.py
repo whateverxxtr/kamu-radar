@@ -1,10 +1,15 @@
-"""Turkish-aware text normalization, PDF text extraction, and job metadata extraction helpers."""
+"""Turkish-aware text normalization, PDF/OCR extraction, Turkish date parsing, and metadata helpers."""
 
 from __future__ import annotations
 
+from datetime import date, datetime
 import hashlib
 import io
+from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 from typing import Iterable
 
 from pypdf import PdfReader
@@ -33,6 +38,21 @@ _TR_ASCII_MAP = str.maketrans(
         "ü": "u",
     }
 )
+
+_TR_MONTHS = {
+    "ocak": 1,
+    "subat": 2,
+    "mart": 3,
+    "nisan": 4,
+    "mayis": 5,
+    "haziran": 6,
+    "temmuz": 7,
+    "agustos": 8,
+    "eylul": 9,
+    "ekim": 10,
+    "kasim": 11,
+    "aralik": 12,
+}
 
 
 def tr_lower(text: str) -> str:
@@ -73,24 +93,201 @@ def compute_content_hash(parts: Iterable[str]) -> str:
     return h.hexdigest()[:24]
 
 
-def extract_text_from_pdf_bytes(pdf_bytes: bytes, max_pages: int = 40) -> str:
-    """Extract readable text from PDF bytes using pypdf."""
-    if not pdf_bytes:
+def is_ocr_available() -> bool:
+    """Return True when both pdftoppm (poppler) and tesseract are available."""
+    return bool(shutil.which("pdftoppm") and shutil.which("tesseract"))
+
+
+def ocr_pdf_bytes(pdf_bytes: bytes, max_pages: int = 8) -> str:
+    """Run Turkish OCR (pdftoppm + tesseract -l tur) on scanned image PDFs."""
+    pdftoppm = shutil.which("pdftoppm")
+    tesseract = shutil.which("tesseract")
+    if not (pdftoppm and tesseract and pdf_bytes):
         return ""
+
     try:
-        reader = PdfReader(io.BytesIO(pdf_bytes))
+        with tempfile.TemporaryDirectory(prefix="kamuradar_ocr_") as td:
+            td_path = Path(td)
+            pdf_file = td_path / "doc.pdf"
+            pdf_file.write_bytes(pdf_bytes)
+            img_prefix = td_path / "page"
+
+            subprocess.run(
+                [
+                    pdftoppm,
+                    "-png",
+                    "-r",
+                    "200",
+                    "-f",
+                    "1",
+                    "-l",
+                    str(max_pages),
+                    str(pdf_file),
+                    str(img_prefix),
+                ],
+                check=False,
+                timeout=35,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            images = sorted(td_path.glob("page-*.png"))
+            if not images:
+                return ""
+
+            # Check available tesseract languages once
+            lang_arg = "tur+eng"
+            try:
+                lang_res = subprocess.run(
+                    [tesseract, "--list-langs"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                langs = set(lang_res.stdout.splitlines())
+                if "tur" in langs and "eng" in langs:
+                    lang_arg = "tur+eng"
+                elif "tur" in langs:
+                    lang_arg = "tur"
+                else:
+                    lang_arg = "eng"
+            except Exception:
+                lang_arg = "tur"
+
+            chunks: list[str] = []
+            for img in images[:max_pages]:
+                res = subprocess.run(
+                    [tesseract, str(img), "stdout", "-l", lang_arg, "--psm", "6"],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=25,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    chunks.append(res.stdout)
+            return clean_whitespace("\n\n".join(chunks))
     except Exception:
         return ""
 
+
+def extract_text_from_pdf_bytes(
+    pdf_bytes: bytes,
+    max_pages: int = 40,
+    *,
+    enable_ocr: bool = True,
+) -> str:
+    """Extract readable text from PDF bytes using pypdf, with automatic Turkish OCR fallback."""
+    if not pdf_bytes:
+        return ""
     chunks: list[str] = []
-    for page in reader.pages[:max_pages]:
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        for page in reader.pages[:max_pages]:
+            try:
+                page_text = page.extract_text() or ""
+            except Exception:
+                page_text = ""
+            if page_text.strip():
+                chunks.append(page_text)
+    except Exception:
+        chunks = []
+
+    extracted = clean_whitespace("\n\n".join(chunks))
+    if len(extracted) < 80 and enable_ocr and is_ocr_available():
+        ocr_text = ocr_pdf_bytes(pdf_bytes, max_pages=min(max_pages, 8))
+        if len(ocr_text) > len(extracted):
+            return ocr_text
+    return extracted
+
+
+# --- Turkish Date & Deadline Parsing ---
+
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_DMY_DATE_RE = re.compile(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b")
+_TR_MONTH_PATTERN = "|".join(_TR_MONTHS.keys())
+_TR_TEXT_DATE_RE = re.compile(
+    rf"\b(\d{{1,2}})\s+({_TR_MONTH_PATTERN})(?:\s+(\d{{4}}))?\b",
+    re.IGNORECASE,
+)
+
+
+def parse_turkish_date(raw: str, reference_date: date | None = None) -> date | None:
+    """Parse ISO, DD.MM.YYYY, or Turkish named dates like '15 Ocak 2027' or '7 Ocak'."""
+    if not raw:
+        return None
+    ref = reference_date or date.today()
+    s = raw.strip()
+
+    # If a range like "18 Aralık - 7 Ocak" is passed, inspect the end date first
+    if " - " in s or " – " in s:
+        parts = re.split(r"\s*[-–]\s*", s)
+        if len(parts) >= 2:
+            end_dt = parse_turkish_date(parts[-1], reference_date=ref)
+            if end_dt:
+                return end_dt
+
+    m_iso = _ISO_DATE_RE.search(s)
+    if m_iso:
         try:
-            page_text = page.extract_text() or ""
-        except Exception:
-            page_text = ""
-        if page_text.strip():
-            chunks.append(page_text)
-    return clean_whitespace("\n\n".join(chunks))
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            pass
+
+    m_dmy = _DMY_DATE_RE.search(s)
+    if m_dmy:
+        try:
+            return date(int(m_dmy.group(3)), int(m_dmy.group(2)), int(m_dmy.group(1)))
+        except ValueError:
+            pass
+
+    folded = tr_fold(s)
+    m_tr = _TR_TEXT_DATE_RE.search(folded)
+    if m_tr:
+        day = int(m_tr.group(1))
+        month = _TR_MONTHS[m_tr.group(2)]
+        year_str = m_tr.group(3)
+        if year_str:
+            year = int(year_str)
+        else:
+            # Infer year when only day+month is given (e.g. Dec announcement ending in Jan)
+            year = ref.year
+            if ref.month >= 10 and month <= 3:
+                year = ref.year + 1
+            elif ref.month <= 2 and month >= 11:
+                year = ref.year - 1
+        try:
+            return date(year, month, day)
+        except ValueError:
+            pass
+
+    return None
+
+
+def normalize_deadline_iso(raw: str, reference_date: date | None = None) -> str:
+    """Return canonical YYYY-MM-DD string for a deadline, or '' if unparseable."""
+    dt = parse_turkish_date(raw, reference_date=reference_date)
+    return dt.isoformat() if dt else ""
+
+
+def is_deadline_active(deadline_iso: str, today: date | None = None) -> bool:
+    """Return True if deadline is today/future (ongoing or not started yet) or unknown."""
+    if not deadline_iso:
+        return True
+    ref = today or date.today()
+    dt = parse_turkish_date(deadline_iso, reference_date=ref)
+    if dt is None:
+        return True
+    return dt >= ref
+
+
+def days_until_deadline(deadline_iso: str, today: date | None = None) -> int | None:
+    if not deadline_iso:
+        return None
+    ref = today or date.today()
+    dt = parse_turkish_date(deadline_iso, reference_date=ref)
+    if dt is None:
+        return None
+    return (dt - ref).days
 
 
 def classify_job_category(title: str, category_hint: str = "", body: str = "") -> str:
@@ -120,6 +317,8 @@ def classify_job_category(title: str, category_hint: str = "", body: str = "") -
         "işçi alacak",
         "eski hükümlü",
         "engelli işçi",
+        "daimi / tam zamanlı",
+        "büro işçisi",
     )
     if any(t in combined for t in isci_terms):
         return "isci"
@@ -148,11 +347,12 @@ def classify_job_category(title: str, category_hint: str = "", body: str = "") -
         "itfaiye",
         "kadrolu",
         "657 sayılı",
+        "merkezi yerleştirme",
+        "kpss-20",
     )
     if any(t in combined for t in memur_terms):
         return "memur"
 
-    # Fallback check in body
     if any(t in body_head for t in akademik_terms):
         return "akademik"
     if any(t in body_head for t in isci_terms):
@@ -239,6 +439,15 @@ _DEADLINE_PATTERNS = (
         r"(\d{1,2}[./-]\d{1,2}[./-]\d{4})\s*[-–]\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"(?:son\s+başvuru\s+tarihi|bitiş\s+tarihi)[^\n]{0,20}?"
+        r"(\d{1,2}\s+(?:Ocak|Şubat|Mart|Nisan|Mayıs|Haziran|Temmuz|Ağustos|Eylül|Ekim|Kasım|Aralık)\s+\d{4})",
+        re.IGNORECASE,
+    ),
+)
+
+_RANGE_PATTERN = re.compile(
+    r"(\d{1,2}[./-]\d{1,2}[./-]\d{4})\s*[-–]\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})"
 )
 
 
@@ -260,8 +469,8 @@ def extract_deadline_hint(text: str) -> str:
     """Try to extract an application deadline date string from Turkish announcement text."""
     if not text:
         return ""
-    sample = text[:8000]
-    for pattern in _DEADLINE_PATTERNS[:2]:
+    sample = text[:10000]
+    for pattern in (_DEADLINE_PATTERNS[0], _DEADLINE_PATTERNS[1], _DEADLINE_PATTERNS[3]):
         m = pattern.search(sample)
         if m:
             return m.group(1)
@@ -269,6 +478,45 @@ def extract_deadline_hint(text: str) -> str:
     if m_range:
         return m_range.group(2)
     return ""
+
+
+def extract_date_range_hints(text: str) -> tuple[str, str]:
+    """Extract (start_date, end_date) if an explicit application date range is present."""
+    if not text:
+        return "", ""
+    m = _RANGE_PATTERN.search(text[:10000])
+    if m:
+        return m.group(1), m.group(2)
+    return "", extract_deadline_hint(text)
+
+
+_DOC_HEURISTICS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Diploma veya Mezuniyet Belgesi (e-Devlet / Barkodlu)", ("diploma", "mezuniyet belgesi")),
+    ("KPSS Sonuç Belgesi", ("kpss sonuç", "kpss puan", "kpss (b)", "kpss (a)")),
+    ("YDS / YÖKDİL Yabancı Dil Belgesi", ("yds", "yökdil", "yabancı dil belgesi")),
+    ("ALES Sonuç Belgesi", ("ales",)),
+    ("Özgeçmiş (CV) / YÖKSİS Özgeçmiş", ("özgeçmiş", "yöksis", "cv")),
+    ("SGK Hizmet Dökümü / Mesleki Tecrübe Belgesi", ("sgk hizmet", "mesleki tecrübe", "hizmet dökümü", "çalışma belgesi")),
+    ("Adli Sicil Kaydı (e-Devlet)", ("adli sicil", "sabıka kaydı")),
+    ("Askerlik Durum Belgesi (Erkek adaylar)", ("askerlik durum", "terhis belgesi")),
+    ("Sağlık Kurulu / Heyet Raporu", ("sağlık raporu", "heyet raporu", "sağlık kurulu")),
+    ("Sürücü Belgesi (Ehliyet)", ("sürücü belgesi", "ehliyet")),
+    ("Vesikalık / Biyometrik Fotoğraf", ("fotoğraf",)),
+    ("Sertifika / Transkript", ("sertifika", "transkript")),
+    ("e-Devlet / Kariyer Kapısı Başvuru Formu", ("kariyer kapısı", "başvuru formu", "dilekçe")),
+)
+
+
+def extract_required_documents_heuristic(text: str) -> list[str]:
+    """Extract likely required application documents from Turkish announcement text."""
+    if not text:
+        return []
+    low = tr_lower(text[:16000])
+    docs: list[str] = []
+    for label, triggers in _DOC_HEURISTICS:
+        if any(t in low for t in triggers):
+            docs.append(label)
+    return docs[:10]
 
 
 def parse_csv_items(raw: str) -> list[str]:

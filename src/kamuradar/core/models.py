@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -39,6 +39,18 @@ USER_STATUS_LABELS = {
     "gizli": "İlgilenmiyorum",
 }
 
+APPLICATION_STAGES = (
+    ("hazirlik", "Hazırlık / İnceleniyor"),
+    ("basvuruldu", "Başvuru Yapıldı"),
+    ("evrak_teslim", "Evrak Teslim Edildi"),
+    ("mulakat", "Yazılı / Sözlü Mülakat"),
+    ("asil", "Asil Kazandı"),
+    ("yedek", "Yedek Liste"),
+    ("sonuclandi", "Sonuçlandı / Kapandı"),
+)
+
+APPLICATION_STAGE_LABELS = dict(APPLICATION_STAGES)
+
 
 @dataclass
 class UserProfile:
@@ -55,7 +67,7 @@ class UserProfile:
     target_categories: list[str] = field(
         default_factory=lambda: ["memur", "sozlesmeli", "isci", "akademik", "diger"]
     )
-    certificates_and_licenses: list[str] = field(default_factory=list)  # e.g. ["B sınıfı ehliyet"]
+    certificates_and_licenses: list[str] = field(default_factory=list)
     experience_years: int = 0
     include_keywords: list[str] = field(default_factory=list)
     exclude_keywords: list[str] = field(default_factory=list)
@@ -100,6 +112,9 @@ class AppSettings:
         default_factory=lambda: [
             "kariyer_kapisi",
             "resmi_gazete",
+            "iskur",
+            "osym",
+            "yok_akademik",
             "sbb_kamuilan",
             "ilan_gov",
         ]
@@ -107,8 +122,16 @@ class AppSettings:
     notify_verdicts: list[str] = field(default_factory=lambda: ["uygun", "kismen_uygun"])
     min_notify_score: int = 60
     desktop_notifications: bool = True
+    deadline_reminders: bool = True
+    hide_expired: bool = True
+    enable_pdf_ocr: bool = True
     minimize_to_tray: bool = True
     max_jobs_per_source: int = 40
+    # Future mobile app / remote notification integration
+    ntfy_url: str = ""
+    api_host: str = "127.0.0.1"
+    api_port: int = 8765
+    api_token: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -132,7 +155,9 @@ class JobPosting:
     category: str = "diger"
     city: str = ""
     published_at: str = ""
+    application_start: str = ""
     deadline: str = ""
+    deadline_iso: str = ""  # Canonical YYYY-MM-DD for exact active/expired & reminder math
     summary: str = ""
     raw_text: str = ""
     pdf_urls: list[str] = field(default_factory=list)
@@ -141,7 +166,11 @@ class JobPosting:
     id: int | None = None
     first_seen_at: str = ""
     user_status: str = "yeni"
+    application_stage: str = "hazirlik"
+    user_notes: str = ""
+    checklist: list[dict[str, Any]] = field(default_factory=list)  # [{"text": str, "done": bool}]
     notified_at: str | None = None
+    deadline_reminded_days: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -155,6 +184,8 @@ class EligibilityAnalysis:
     summary: str = ""
     reasons_for: list[str] = field(default_factory=list)
     reasons_against: list[str] = field(default_factory=list)
+    required_documents: list[str] = field(default_factory=list)
+    osym_codes: list[str] = field(default_factory=list)
     extracted_deadline: str = ""
     extracted_kpss: str = ""
     model_used: str = ""
@@ -188,3 +219,4 @@ class ScanSummary:
     analyzed_count: int = 0
     eligible_count: int = 0
     notified_count: int = 0
+    reminded_count: int = 0

@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from kamuradar.core.models import AppSettings, JobPosting
-from kamuradar.core.text_utils import classify_job_category, extract_deadline_hint
+from kamuradar.core.text_utils import (
+    classify_job_category,
+    extract_deadline_hint,
+    is_deadline_active,
+    normalize_deadline_iso,
+)
 from kamuradar.scrapers.base import (
     BaseScraper,
     ProgressCallback,
@@ -31,7 +36,6 @@ class IlanGovScraper(BaseScraper):
 
         size = max(5, min(50, settings.max_jobs_per_source))
         with build_http_client(timeout=20.0) as client:
-            # Warm up session cookies
             try:
                 client.get(self.homepage_url)
             except Exception:
@@ -99,6 +103,9 @@ class IlanGovScraper(BaseScraper):
                     pass
 
                 deadline = extract_deadline_hint(raw_text)
+                deadline_iso = normalize_deadline_iso(deadline)
+                if settings.hide_expired and not is_deadline_active(deadline_iso):
+                    continue
                 category = classify_job_category(title, str(ad.get("adTypeName") or ""), raw_text)
 
                 postings.append(
@@ -112,6 +119,7 @@ class IlanGovScraper(BaseScraper):
                         city=city,
                         published_at=published_at,
                         deadline=deadline,
+                        deadline_iso=deadline_iso,
                         summary=raw_text[:350],
                         raw_text=raw_text,
                         metadata={"ad_no": ad.get("adNo")},

@@ -28,7 +28,6 @@ class EligibilityEngine:
             ok, msg, models = self.ollama.health_check()
             self._ollama_checked = True
             if ok and models:
-                # Verify requested model exists (exact or prefix match)
                 target = self.settings.ollama_model.strip()
                 if any(m == target or m.startswith(target + ":") for m in models):
                     self._ollama_ready = True
@@ -55,7 +54,6 @@ class EligibilityEngine:
         pre = run_prefilter(job, profile)
         now = utc_now_iso()
 
-        # Instant rejection for excluded keywords, disabled categories, or strict academic mismatch
         if pre.hard_reject:
             return EligibilityAnalysis(
                 job_id=job.id,
@@ -67,13 +65,14 @@ class EligibilityEngine:
                 summary="Ön eleme kurallarına göre tercihlerinize uygun değil.",
                 reasons_for=pre.reasons_for,
                 reasons_against=pre.reasons_against,
+                required_documents=pre.required_documents,
+                osym_codes=pre.osym_codes,
                 extracted_deadline=pre.extracted_deadline,
                 extracted_kpss=pre.extracted_kpss,
                 model_used="prefilter-hard-reject",
                 analyzed_at=now,
             )
 
-        # Try deep analysis with local Ollama
         if allow_ollama and self.settings.use_ollama:
             ready, err = self.ensure_ollama_ready()
             if ready:
@@ -84,6 +83,7 @@ class EligibilityEngine:
                     parsed, raw = self.ollama.analyze_eligibility(
                         self.settings.ollama_model, job, profile, focused
                     )
+                    docs = parsed.get("required_documents") or pre.required_documents
                     return EligibilityAnalysis(
                         job_id=job.id,
                         verdict=parsed["verdict"],
@@ -94,6 +94,8 @@ class EligibilityEngine:
                         summary=parsed["summary"] or "Ollama uygunluk analizi tamamlandı.",
                         reasons_for=parsed["reasons_for"] or pre.reasons_for,
                         reasons_against=parsed["reasons_against"] or pre.reasons_against,
+                        required_documents=docs,
+                        osym_codes=pre.osym_codes,
                         extracted_deadline=parsed["extracted_deadline"] or pre.extracted_deadline,
                         extracted_kpss=parsed["extracted_kpss"] or pre.extracted_kpss,
                         model_used=f"ollama:{self.settings.ollama_model}",
@@ -105,7 +107,6 @@ class EligibilityEngine:
             elif err:
                 pre.notes.append(err)
 
-        # Graceful fallback: pre-filter only (re-analyzed automatically once Ollama is active)
         fallback_summary = (
             "Ön eleme tamamlandı (Ollama aktif olduğunda derin yapay zeka incelemesi otomatik güncellenir)."
         )
@@ -119,8 +120,30 @@ class EligibilityEngine:
             summary=fallback_summary,
             reasons_for=pre.reasons_for,
             reasons_against=pre.reasons_against,
+            required_documents=pre.required_documents,
+            osym_codes=pre.osym_codes,
             extracted_deadline=pre.extracted_deadline,
             extracted_kpss=pre.extracted_kpss,
             model_used="prefilter-only",
             analyzed_at=now,
+        )
+
+    def ask_question(
+        self,
+        job: JobPosting,
+        profile: UserProfile,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> str:
+        ready, err = self.ensure_ollama_ready()
+        if not ready:
+            raise RuntimeError(err or "Ollama erişilebilir değil.")
+        focused = build_focused_excerpt(job, profile, max_chars=self.settings.ollama_max_chars)
+        return self.ollama.ask_about_job(
+            self.settings.ollama_model,
+            job,
+            profile,
+            focused,
+            question,
+            history=history,
         )

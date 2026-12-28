@@ -1,4 +1,4 @@
-"""Local Ollama HTTP client for structured Turkish public job eligibility analysis."""
+"""Local Ollama HTTP client for structured eligibility analysis and interactive job Q&A chat."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from kamuradar.core.models import EDUCATION_LEVELS, JOB_CATEGORIES, JobPosting, UserProfile
+from kamuradar.core.nitelik_kodlari import extract_osym_codes, format_osym_codes_for_prompt
 
 
 _EDU_LABEL = dict(EDUCATION_LEVELS)
@@ -34,6 +35,7 @@ RESPONSE_JSON_SCHEMA: dict[str, Any] = {
         "summary": {"type": "string"},
         "reasons_for": {"type": "array", "items": {"type": "string"}},
         "reasons_against": {"type": "array", "items": {"type": "string"}},
+        "required_documents": {"type": "array", "items": {"type": "string"}},
         "extracted_deadline": {"type": "string"},
         "extracted_kpss": {"type": "string"},
     },
@@ -44,6 +46,7 @@ RESPONSE_JSON_SCHEMA: dict[str, Any] = {
         "summary",
         "reasons_for",
         "reasons_against",
+        "required_documents",
         "extracted_deadline",
         "extracted_kpss",
     ],
@@ -54,12 +57,17 @@ SYSTEM_PROMPT = """Sen Türkiye'deki kamu personeli alım ilanlarını (memur, 4
 Görevin: Verilen ADAY PROFİLİ ile KAMU İLANI METNİNİ titizlikle karşılaştırıp adayın ilandaki pozisyonlardan EN AZ BİRİNE başvurup başvuramayacağını belirlemek ve YALNIZCA geçerli JSON döndürmektir.
 
 Değerlendirme kuralları:
-1. Tek bir ilanda birden fazla pozisyon/kadro olabilir. Aday en az bir pozisyonun mezuniyet bölümü, KPSS puan türü/taban puanı, yaş, cinsiyet, askerlik, YDS ve özel şartlarını karşılıyorsa verdict="uygun" ver ve o pozisyon adlarını matched_positions listesine yaz.
-2. İlan metni sadece başlık/kısa özet içeriyorsa ve detaylı şartlar (bölüm, KPSS taban puanı vb.) metinde yoksa kesin ret verme; adayın alanıyla alakalı görünüyorsa verdict="kismen_uygun" veya "belirsiz" ver ve eksik detayları reasons_against içine not et.
+1. Tek bir ilanda birden fazla pozisyon/kadro olabilir. Aday en az bir pozisyonun mezuniyet bölümü, ÖSYM nitelik kodu, KPSS puan türü/taban puanı, yaş, cinsiyet, askerlik, YDS ve özel şartlarını karşılıyorsa verdict="uygun" ver ve o pozisyon adlarını matched_positions listesine yaz.
+2. İlan metni sadece başlık/kısa özet içeriyorsa ve detaylı şartlar metinde yoksa kesin ret verme; adayın alanıyla alakalı görünüyorsa verdict="kismen_uygun" veya "belirsiz" ver ve eksik detayları reasons_against içine not et.
 3. Bölüm, eğitim düzeyi, KPSS puanı veya yaş şartı açıkça tutmuyorsa verdict="uygun_degil" ver ve nedenini net yaz.
 4. Sadece 1-2 belge/sertifika/YDS/şehir belirsizliği varsa verdict="kismen_uygun" ver.
-5. score değeri 0-100 arası tam sayı olmalı (uygun: 75-100, kismen_uygun: 45-74, belirsiz: 30-55, uygun_degil: 0-39).
-6. Tüm açıklamalar kısa, net ve Türkçe olsun. JSON dışında hiçbir metin yazma."""
+5. required_documents alanına başvuru için istenen belgeleri (ör. Diploma, KPSS Sonuç Belgesi, SGK Hizmet Dökümü, YDS Belgesi, Sağlık Raporu vb.) kısa maddeler halinde listele.
+6. score değeri 0-100 arası tam sayı olmalı (uygun: 75-100, kismen_uygun: 45-74, belirsiz: 30-55, uygun_degil: 0-39).
+7. Tüm açıklamalar kısa, net ve Türkçe olsun. JSON dışında hiçbir metin yazma."""
+
+CHAT_SYSTEM_PROMPT = """Sen Türkiye kamu ilanları konusunda uzman bir kariyer asistanısın.
+Sana verilen İLAN METNİ ve ADAY PROFİLİ çerçevesinde kullanıcının ilanla ilgili sorularını (mülakat, maaş/katsayı, istenen belgeler, başvuru şekli, özel şartlar vb.) kısa, net ve tamamen ilan metnine sadık kalarak Türkçe yanıtla.
+İlan metninde açıkça yazmayan bir bilgiyi uydurma; metinde geçmiyorsa 'İlan metninde bu bilgi açıkça belirtilmemiş' diye söyle."""
 
 
 def format_profile_for_prompt(profile: UserProfile) -> str:
@@ -90,6 +98,9 @@ def format_profile_for_prompt(profile: UserProfile) -> str:
 
 
 def build_user_prompt(job: JobPosting, profile: UserProfile, focused_text: str) -> str:
+    codes = extract_osym_codes(focused_text)
+    codes_block = format_osym_codes_for_prompt(codes)
+    codes_section = f"\n\n{codes_block}" if codes_block else ""
     return (
         "### ADAY PROFİLİ\n"
         f"{format_profile_for_prompt(profile)}\n\n"
@@ -100,7 +111,7 @@ def build_user_prompt(job: JobPosting, profile: UserProfile, focused_text: str) 
         f"- Kategori: {_CAT_LABEL.get(job.category, job.category)}\n"
         f"- Şehir(ler): {job.city or 'İlan metninde'}\n"
         f"- Son Başvuru Tarihi: {job.deadline or 'Metinden çıkar'}\n"
-        f"- Link: {job.url}\n\n"
+        f"- Link: {job.url}{codes_section}\n\n"
         "### İLAN METNİ\n"
         f"{focused_text}\n\n"
         "Lütfen yukarıdaki kurallara göre JSON formatında uygunluk analizini döndür."
@@ -115,7 +126,6 @@ class OllamaClient:
         self.timeout_sec = max(15, int(timeout_sec))
 
     def health_check(self) -> tuple[bool, str, list[str]]:
-        """Check Ollama connectivity and return available local models."""
         try:
             with httpx.Client(timeout=5.0) as client:
                 resp = client.get(f"{self.base_url}/api/tags")
@@ -143,7 +153,6 @@ class OllamaClient:
         profile: UserProfile,
         focused_text: str,
     ) -> tuple[dict[str, Any], str]:
-        """Run Ollama /api/chat and return parsed JSON dict plus raw text."""
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": build_user_prompt(job, profile, focused_text)},
@@ -162,7 +171,6 @@ class OllamaClient:
         with httpx.Client(timeout=httpx.Timeout(self.timeout_sec, connect=8.0)) as client:
             resp = client.post(f"{self.base_url}/api/chat", json=payload)
             if resp.status_code == 400:
-                # Older Ollama versions only accept format="json" rather than JSON schema objects
                 payload["format"] = "json"
                 resp = client.post(f"{self.base_url}/api/chat", json=payload)
             resp.raise_for_status()
@@ -172,13 +180,57 @@ class OllamaClient:
         parsed = parse_llm_json(raw_content)
         return parsed, raw_content
 
+    def ask_about_job(
+        self,
+        model: str,
+        job: JobPosting,
+        profile: UserProfile,
+        focused_text: str,
+        question: str,
+        history: list[dict[str, str]] | None = None,
+    ) -> str:
+        """Interactive Q&A about a specific public job posting using local Ollama."""
+        context_block = (
+            "### ADAY PROFİLİ\n"
+            f"{format_profile_for_prompt(profile)}\n\n"
+            f"### İLAN: {job.institution} — {job.title}\n"
+            f"Son Başvuru: {job.deadline or 'Metinden bakınız'} | Şehir: {job.city or 'İlan metninde'}\n"
+            f"Link: {job.url}\n\n"
+            f"### İLAN METNİ\n{focused_text}"
+        )
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": CHAT_SYSTEM_PROMPT + "\n\n" + context_block}
+        ]
+        for msg in (history or [])[-8:]:
+            role = msg.get("role")
+            content = (msg.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": question.strip()})
+
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "options": {
+                "temperature": 0.2,
+                "num_ctx": 8192,
+            },
+        }
+        with httpx.Client(timeout=httpx.Timeout(self.timeout_sec, connect=8.0)) as client:
+            resp = client.post(f"{self.base_url}/api/chat", json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+
+        raw = str((body.get("message") or {}).get("content") or "").strip()
+        return _THINK_TAG_RE.sub("", raw).strip() or "Yanıt üretilemedi."
+
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
 def parse_llm_json(raw_text: str) -> dict[str, Any]:
-    """Robustly parse JSON returned by local LLMs (handles <think> blocks and markdown fences)."""
     cleaned = _THINK_TAG_RE.sub("", raw_text or "").strip()
     fence = _CODE_FENCE_RE.search(cleaned)
     if fence:
@@ -221,6 +273,7 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
         "summary": str(obj.get("summary") or "").strip(),
         "reasons_for": _str_list(obj.get("reasons_for")),
         "reasons_against": _str_list(obj.get("reasons_against")),
+        "required_documents": _str_list(obj.get("required_documents")),
         "extracted_deadline": str(obj.get("extracted_deadline") or "").strip(),
         "extracted_kpss": str(obj.get("extracted_kpss") or "").strip(),
     }

@@ -4,14 +4,20 @@ from __future__ import annotations
 
 from kamuradar.scrapers.base import BaseScraper
 from kamuradar.scrapers.ilan_gov import IlanGovScraper
+from kamuradar.scrapers.iskur import IskurScraper
 from kamuradar.scrapers.kariyer_kapisi import KariyerKapisiScraper
+from kamuradar.scrapers.osym import OsymScraper
 from kamuradar.scrapers.resmi_gazete import ResmiGazeteScraper
 from kamuradar.scrapers.sbb_kamuilan import SbbKamuIlanScraper
+from kamuradar.scrapers.yok_akademik import YokAkademikScraper
 
 
 ALL_SCRAPERS: list[type[BaseScraper]] = [
     KariyerKapisiScraper,
     ResmiGazeteScraper,
+    IskurScraper,
+    OsymScraper,
+    YokAkademikScraper,
     SbbKamuIlanScraper,
     IlanGovScraper,
 ]

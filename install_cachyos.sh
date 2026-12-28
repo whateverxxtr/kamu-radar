@@ -45,7 +45,7 @@ sed "s|^Exec=kamuradar|Exec=$BIN_DIR/kamuradar|" \
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true
 
-# 5. Ollama kontrolü
+# 5. Ollama ve Türkçe OCR kontrolü
 if ! command -v ollama >/dev/null 2>&1; then
     echo ""
     echo "[Not] Ollama yüklü görünmüyor. CachyOS'ta kurmak için:"
@@ -54,6 +54,11 @@ if ! command -v ollama >/dev/null 2>&1; then
     echo "      ollama pull qwen2.5:7b"
 else
     echo "==> Ollama bulundu. Türkçe ilan analizi için önerilen model: ollama pull qwen2.5:7b"
+fi
+
+if ! command -v tesseract >/dev/null 2>&1 || ! command -v pdftoppm >/dev/null 2>&1; then
+    echo "[Not] Taranmış (görsel) PDF ilanları için opsiyonel Türkçe OCR kurmak istersen:"
+    echo "      sudo pacman -S tesseract tesseract-data-tur poppler"
 fi
 
 echo ""
