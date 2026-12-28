@@ -74,11 +74,30 @@ QComboBox::drop-down {
     width: 24px;
 }
 
+QComboBox QLineEdit {
+    border: none;
+    padding: 0;
+    background: transparent;
+}
+
 QComboBox QAbstractItemView {
     background-color: #151b28;
     border: 1px solid #2e3b55;
     selection-background-color: #0369a1;
     color: #f1f5f9;
+}
+
+QListWidget::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #475569;
+    background-color: #0f1420;
+}
+
+QListWidget::indicator:checked {
+    background-color: #0284c7;
+    border-color: #38bdf8;
 }
 
 QPushButton {

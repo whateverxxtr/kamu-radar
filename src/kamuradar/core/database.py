@@ -269,6 +269,36 @@ class Database:
                 ("migration_v050_new_sources", '{"done": true}', utc_now_iso()),
             )
 
+        # One-time v0.6.0 migration: enable the 3 newly added official portals (12 total)
+        mig_v060 = conn.execute(
+            "SELECT 1 FROM kv_store WHERE key = 'migration_v060_new_sources'"
+        ).fetchone()
+        if mig_v060 is None:
+            settings_row = conn.execute(
+                "SELECT value_json FROM kv_store WHERE key = 'app_settings'"
+            ).fetchone()
+            if settings_row:
+                try:
+                    sdata = json.loads(settings_row["value_json"])
+                    sources = list(sdata.get("enabled_sources") or [])
+                    changed = False
+                    for new_src in ("tubitak", "saglik_yhgm", "msb_pertem"):
+                        if new_src not in sources:
+                            sources.append(new_src)
+                            changed = True
+                    if changed:
+                        sdata["enabled_sources"] = sources
+                        conn.execute(
+                            "UPDATE kv_store SET value_json = ?, updated_at = ? WHERE key = 'app_settings'",
+                            (json.dumps(sdata, ensure_ascii=False), utc_now_iso()),
+                        )
+                except Exception:
+                    pass
+            conn.execute(
+                "INSERT OR REPLACE INTO kv_store(key, value_json, updated_at) VALUES (?, ?, ?)",
+                ("migration_v060_new_sources", '{"done": true}', utc_now_iso()),
+            )
+
     # --- KV: Profile(s) & Settings ---
 
     def _get_kv(self, key: str) -> dict[str, Any] | None:

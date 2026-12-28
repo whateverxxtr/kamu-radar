@@ -143,6 +143,9 @@ class AppSettings:
             "ilan_gov",
             "yerel_yonetimler",
             "adalet_pgm",
+            "tubitak",
+            "saglik_yhgm",
+            "msb_pertem",
         ]
     )
     # Strictly notify ONLY when verdict == "uygun" (Başvurabilirsin)

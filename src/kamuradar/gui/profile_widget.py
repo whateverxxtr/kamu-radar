@@ -6,11 +6,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QMetaMethod, Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -30,8 +32,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from kamuradar.core.bolumler import ALL_DEPARTMENTS, get_departments_for_level
 from kamuradar.core.models import EDUCATION_LEVELS, JOB_CATEGORIES, UserProfile
-from kamuradar.core.text_utils import parse_csv_items
+from kamuradar.core.nitelik_kodlari import find_codes_for_departments
+from kamuradar.core.text_utils import parse_csv_items, tr_fold
+from kamuradar.gui.catalog_dialogs import DepartmentPickerDialog, OsymCodesDialog
 from kamuradar.services.profile_pdf_parser import merge_into_profile, parse_profile_from_pdf
 
 
@@ -41,10 +46,12 @@ class ProfileWidget(QWidget):
     profile_created = Signal(str)  # profile_name
     profile_deleted = Signal(str)  # profile_id
     pdf_imported = Signal(str)  # summary status message
+    osym_dictionary_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._loading_profiles = False
+        self._selected_departments: list[str] = []
         self.setAcceptDrops(True)
         self._build_ui()
 
@@ -75,6 +82,10 @@ class ProfileWidget(QWidget):
         self.delete_profile_btn.setToolTip("Seçili profili sil")
         self.delete_profile_btn.clicked.connect(self._on_delete_profile_clicked)
 
+        self.osym_dict_btn = QPushButton("ÖSYM Kod Sözlüğü")
+        self.osym_dict_btn.setToolTip("ÖSYM KPSS nitelik kodlarını (4531, 3249, 4001 vb.) kod veya bölüm adıyla ara")
+        self.osym_dict_btn.clicked.connect(self._on_open_osym_dict)
+
         self.import_pdf_btn = QPushButton("PDF'den Otomatik Doldur (KPSS / Mezuniyet)")
         self.import_pdf_btn.setObjectName("primaryBtn")
         self.import_pdf_btn.setToolTip(
@@ -88,6 +99,7 @@ class ProfileWidget(QWidget):
         top_layout.addWidget(self.new_profile_btn)
         top_layout.addWidget(self.delete_profile_btn)
         top_layout.addStretch()
+        top_layout.addWidget(self.osym_dict_btn)
         top_layout.addWidget(self.import_pdf_btn)
         outer.addWidget(top_bar)
 
@@ -126,11 +138,73 @@ class ProfileWidget(QWidget):
         self.edu_combo = QComboBox()
         for code, label in EDUCATION_LEVELS:
             self.edu_combo.addItem(label, code)
+        self.edu_combo.currentIndexChanged.connect(self._on_education_level_changed)
         edu_form.addRow("Eğitim Düzeyi:", self.edu_combo)
 
+        # Searchable Department Selector + Multi-Select Catalog + Selected Departments List
+        dept_container = QWidget()
+        dept_v = QVBoxLayout(dept_container)
+        dept_v.setContentsMargins(0, 0, 0, 0)
+        dept_v.setSpacing(6)
+
+        dept_pick_row = QHBoxLayout()
+        dept_pick_row.setSpacing(6)
+        self.dept_picker_combo = QComboBox()
+        self.dept_picker_combo.setEditable(True)
+        self.dept_picker_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.dept_picker_combo.setMinimumWidth(220)
+        if self.dept_picker_combo.lineEdit() is not None:
+            self.dept_picker_combo.lineEdit().setPlaceholderText(
+                "Listeden bölüm seçin veya yazıp arayın..."
+            )
+            self.dept_picker_combo.lineEdit().returnPressed.connect(self._add_dept_from_combo)
+
+        self.add_dept_btn = QPushButton("+ Ekle")
+        self.add_dept_btn.setObjectName("primaryBtn")
+        self.add_dept_btn.clicked.connect(self._add_dept_from_combo)
+
+        self.browse_depts_btn = QPushButton("Tüm Bölümler...")
+        self.browse_depts_btn.setToolTip(
+            f"Türkiye'deki tüm Lise, Ön Lisans ve Lisans bölümlerinden ({len(ALL_DEPARTMENTS)} bölüm) çoklu seçim yap"
+        )
+        self.browse_depts_btn.clicked.connect(self._open_department_catalog)
+
+        dept_pick_row.addWidget(self.dept_picker_combo, 1)
+        dept_pick_row.addWidget(self.add_dept_btn)
+        dept_pick_row.addWidget(self.browse_depts_btn)
+        dept_v.addLayout(dept_pick_row)
+
+        sel_row = QHBoxLayout()
+        sel_row.setSpacing(6)
+        self.selected_depts_list = QListWidget()
+        self.selected_depts_list.setMaximumHeight(78)
+        self.selected_depts_list.setStyleSheet(
+            "QListWidget { background-color: #0e131d; border: 1px solid #263044; border-radius: 6px; padding: 3px; }"
+            "QListWidget::item { padding: 3px 6px; color: #86efac; font-weight: 600; }"
+            "QListWidget::item:selected { background-color: #1e3a5f; color: #ffffff; }"
+        )
+        self.selected_depts_list.setToolTip("Çıkarmak için bölüme çift tıklayın veya 'Çıkar' butonuna basın")
+        self.selected_depts_list.itemDoubleClicked.connect(lambda _it: self._remove_selected_dept())
+
+        self.remove_dept_btn = QPushButton("Çıkar")
+        self.remove_dept_btn.clicked.connect(self._remove_selected_dept)
+        sel_row.addWidget(self.selected_depts_list, 1)
+        sel_row.addWidget(self.remove_dept_btn, 0, Qt.AlignmentFlag.AlignTop)
+        dept_v.addLayout(sel_row)
+
+        self.dept_osym_preview_lbl = QLabel("")
+        self.dept_osym_preview_lbl.setWordWrap(True)
+        self.dept_osym_preview_lbl.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 600;")
+        dept_v.addWidget(self.dept_osym_preview_lbl)
+
+        # Hidden synchronized text field preserving backward compatibility with CSV accessors/tests
         self.dept_edit = QLineEdit()
-        self.dept_edit.setPlaceholderText("Virgülle ayırın: Bilgisayar Mühendisliği, Yazılım Mühendisliği")
-        edu_form.addRow("Mezuniyet Bölüm(leri):", self.dept_edit)
+        self.dept_edit.setVisible(False)
+        dept_v.addWidget(self.dept_edit)
+
+        edu_form.addRow("Mezuniyet Bölüm(leri):", dept_container)
+        self._populate_dept_combo()
+        self._sync_departments_ui()
 
         self.exp_spin = QSpinBox()
         self.exp_spin.setRange(0, 50)
@@ -281,12 +355,144 @@ class ProfileWidget(QWidget):
         else:
             self.age_preview.setText("")
 
+    # --- Searchable Turkish Department Picker & Live ÖSYM Code Preview ---
+
+    def _populate_dept_combo(self) -> None:
+        edu = str(self.edu_combo.currentData() or "")
+        ordered: list[str] = []
+        seen: set[str] = set()
+        if edu:
+            for entry in get_departments_for_level(edu):
+                f = tr_fold(entry.name)
+                if f not in seen:
+                    seen.add(f)
+                    ordered.append(entry.name)
+        for entry in ALL_DEPARTMENTS:
+            f = tr_fold(entry.name)
+            if f not in seen:
+                seen.add(f)
+                ordered.append(entry.name)
+
+        self.dept_picker_combo.blockSignals(True)
+        try:
+            self.dept_picker_combo.clear()
+            self.dept_picker_combo.addItems(ordered)
+            completer = QCompleter(ordered, self.dept_picker_combo)
+            completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            completer.setFilterMode(Qt.MatchFlag.MatchContains)
+            completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+            completer.setMaxVisibleItems(14)
+            self.dept_picker_combo.setCompleter(completer)
+            self.dept_picker_combo.setCurrentIndex(-1)
+            self.dept_picker_combo.setCurrentText("")
+        finally:
+            self.dept_picker_combo.blockSignals(False)
+
+    def _on_education_level_changed(self) -> None:
+        self._populate_dept_combo()
+        self._update_osym_preview()
+
+    def _sync_departments_ui(self) -> None:
+        self.selected_depts_list.clear()
+        for dept in self._selected_departments:
+            self.selected_depts_list.addItem(dept)
+        self.dept_edit.setText(", ".join(self._selected_departments))
+        self.remove_dept_btn.setEnabled(bool(self._selected_departments))
+        self._update_osym_preview()
+
+    def _update_osym_preview(self) -> None:
+        edu = str(self.edu_combo.currentData() or "")
+        codes = find_codes_for_departments(self._selected_departments, edu)
+        if codes:
+            code_str = " • ".join(c.code for c in codes[:6])
+            extra = f" (+{len(codes) - 6})" if len(codes) > 6 else ""
+            if self._selected_departments:
+                self.dept_osym_preview_lbl.setText(
+                    f"Eşleşen ÖSYM Kodların: {code_str}{extra}"
+                )
+            else:
+                self.dept_osym_preview_lbl.setText(
+                    f"Genel ÖSYM Kodu: {code_str} — Yukarıdan bölüm seçip '+ Ekle' veya 'Tüm Bölümler...' aç"
+                )
+        else:
+            self.dept_osym_preview_lbl.setText(
+                "Listeden bölüm seçip '+ Ekle'ye basabilir veya 'Tüm Bölümler...' penceresinden çoklu seçebilirsin."
+            )
+
+    def set_departments(self, departments: list[str]) -> None:
+        clean_list: list[str] = []
+        seen: set[str] = set()
+        for raw in departments or []:
+            for part in parse_csv_items(str(raw)):
+                f = tr_fold(part)
+                if f and f not in seen:
+                    seen.add(f)
+                    clean_list.append(part)
+        self._selected_departments = clean_list
+        self._sync_departments_ui()
+
+    def add_department(self, dept: str) -> bool:
+        parts = parse_csv_items(dept or "")
+        if not parts:
+            return False
+        seen = {tr_fold(d) for d in self._selected_departments}
+        added = False
+        for part in parts:
+            f = tr_fold(part)
+            if f and f not in seen:
+                seen.add(f)
+                self._selected_departments.append(part)
+                added = True
+        if added:
+            self._sync_departments_ui()
+        return added
+
+    def _add_dept_from_combo(self) -> None:
+        txt = self.dept_picker_combo.currentText().strip()
+        if not txt:
+            return
+        self.add_department(txt)
+        self.dept_picker_combo.setCurrentIndex(-1)
+        self.dept_picker_combo.setCurrentText("")
+
+    def _remove_selected_dept(self) -> None:
+        if not self._selected_departments:
+            return
+        row = self.selected_depts_list.currentRow()
+        if row < 0:
+            row = len(self._selected_departments) - 1
+        if 0 <= row < len(self._selected_departments):
+            self._selected_departments.pop(row)
+            self._sync_departments_ui()
+
+    def _open_department_catalog(self) -> None:
+        dlg = DepartmentPickerDialog(
+            initial_selected=self._selected_departments,
+            initial_level=str(self.edu_combo.currentData() or ""),
+            parent=self,
+        )
+        if dlg.exec() == DepartmentPickerDialog.DialogCode.Accepted:
+            self.set_departments(dlg.selected_departments())
+
+    def _on_open_osym_dict(self) -> None:
+        if self.isSignalConnected(QMetaMethod.fromSignal(self.osym_dictionary_requested)):
+            self.osym_dictionary_requested.emit()
+        else:
+            dlg = OsymCodesDialog(
+                allow_add_to_profile=True,
+                allow_search_jobs=False,
+                parent=self,
+            )
+            dlg.add_department_requested.connect(self.add_department)
+            dlg.exec()
+
     def load_profile(self, profile: UserProfile) -> None:
         self.name_edit.setText(profile.full_name)
         idx = self.edu_combo.findData(profile.education_level)
         if idx >= 0:
             self.edu_combo.setCurrentIndex(idx)
-        self.dept_edit.setText(", ".join(profile.departments))
+        self._populate_dept_combo()
+        self.set_departments(profile.departments)
         self.exp_spin.setValue(int(profile.experience_years or 0))
         self.certs_edit.setText(", ".join(profile.certificates_and_licenses))
 
@@ -352,10 +558,17 @@ class ProfileWidget(QWidget):
         birth_year = birth_val if birth_val >= 1940 else None
         selected_cats = [code for code, cb in self.cat_checks.items() if cb.isChecked()]
 
+        synced_csv = ", ".join(self._selected_departments)
+        raw_dept_text = self.dept_edit.text().strip()
+        if raw_dept_text != synced_csv:
+            departments = parse_csv_items(raw_dept_text)
+        else:
+            departments = list(self._selected_departments)
+
         return UserProfile(
             full_name=self.name_edit.text().strip(),
             education_level=str(self.edu_combo.currentData()),
-            departments=parse_csv_items(self.dept_edit.text()),
+            departments=departments,
             kpss_scores=kpss,
             ales_score=round(self.ales_spin.value(), 2) if self.ales_spin.value() > 0 else None,
             yds_score=round(self.yds_spin.value(), 2) if self.yds_spin.value() > 0 else None,

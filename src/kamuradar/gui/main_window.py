@@ -51,6 +51,7 @@ from kamuradar.core.models import (
     UserProfile,
 )
 from kamuradar.core.text_utils import days_until_deadline, parse_turkish_date
+from kamuradar.gui.catalog_dialogs import OsymCodesDialog
 from kamuradar.gui.compare_calendar_widget import CompareCalendarWidget
 from kamuradar.gui.icons import create_app_icon
 from kamuradar.gui.profile_widget import ProfileWidget
@@ -269,6 +270,7 @@ class MainWindow(QMainWindow):
         self.profile_widget.profile_created.connect(self._on_profile_created)
         self.profile_widget.profile_deleted.connect(self._on_profile_deleted)
         self.profile_widget.pdf_imported.connect(self.status_lbl_safe_set)
+        self.profile_widget.osym_dictionary_requested.connect(self._open_osym_dictionary)
 
         self.settings_widget = SettingsWidget()
         self.settings_widget.settings_saved.connect(self._on_settings_saved)
@@ -383,6 +385,11 @@ class MainWindow(QMainWindow):
         sub_bar.addWidget(self.only_eligible_cb)
 
         sub_bar.addStretch()
+
+        self.osym_dict_btn = QPushButton("ÖSYM Kod Sözlüğü")
+        self.osym_dict_btn.setToolTip("ÖSYM KPSS nitelik kodlarını kod veya bölüm adıyla ara")
+        self.osym_dict_btn.clicked.connect(self._open_osym_dictionary)
+        sub_bar.addWidget(self.osym_dict_btn)
 
         self.export_ics_btn = QPushButton("Takvime Aktar (.ics)")
         self.export_ics_btn.clicked.connect(self._export_ics)
@@ -1179,6 +1186,32 @@ class MainWindow(QMainWindow):
         if self._selected_job_id is not None:
             self._chat_histories.pop(self._selected_job_id, None)
             self._render_chat_transcript()
+
+    # --- ÖSYM Qualification Code Dictionary ---
+
+    def _open_osym_dictionary(self) -> None:
+        dlg = OsymCodesDialog(
+            allow_add_to_profile=True,
+            allow_search_jobs=True,
+            parent=self,
+        )
+        dlg.search_in_jobs_requested.connect(self._search_osym_code_in_jobs)
+        dlg.add_department_requested.connect(self._add_department_from_dictionary)
+        dlg.exec()
+
+    def _search_osym_code_in_jobs(self, code: str) -> None:
+        self.tabs.setCurrentWidget(self.jobs_tab)
+        self.search_edit.setText(code)
+        self.status_lbl.setText(f"İlanlarda ÖSYM {code} kodu filtrelendi.")
+
+    def _add_department_from_dictionary(self, dept: str) -> None:
+        added = self.profile_widget.add_department(dept)
+        if added:
+            self.status_lbl.setText(
+                f"'{dept}' profil bölüm listesine eklendi (kalıcı olması için Profilim sekmesinde Kaydet'e basın)."
+            )
+        else:
+            self.status_lbl.setText(f"'{dept}' zaten profil bölüm listenizde mevcut.")
 
     # --- Exporters (.ics / .csv) ---
 

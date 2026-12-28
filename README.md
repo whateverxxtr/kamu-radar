@@ -2,15 +2,14 @@
 
 **KamuRadar**, Türkiye'deki resmi kamu personel alım portallarını (memur, 4/B sözleşmeli, sürekli/geçici işçi, akademik personel) periyodik olarak tarayan, yerel **Ollama** yapay zeka modeli ile senin profiline uygunluğunu inceleyen ve uygun ilan çıktığında **Linux masaüstü bildirimi** gönderen açık kaynaklı bir Qt6 (`PySide6`) masaüstü uygulamasıdır.
 
-## Özellikler (v0.5.0)
+## Özellikler (v0.6.0)
 
-- **Tek Bakışta Kadro Özet Rozetleri:** Her ilanın karar raporunda, bildirimlerinde, karşılaştırma tablosunda ve mobil PWA'da **Mülakat (Yok / Var)**, **Kontenjan**, **Başvuru Kanalı** (Kariyer Kapısı / İŞKUR / ÖSYM / Şahsen) ve **Kadro/Sözleşme Tipi** (4/B, 657 Kadrolu, 4/D Sürekli İşçi, 375 KHK Bilişim, Akademik) renkli rozetler olarak otomatik çıkarılır.
-- **Karşılaştırma Matrisi & Aylık Başvuru Takvimi Sekmesi:** Başvurabileceğin ve favorilediğin ilanları mülakat, kontenjan, KPSS, evrak durumu ve kalan güne göre yan yana kıyasla; interaktif aylık takvimde kapanış günlerini renk kodlu gör ve `.ics` olarak dışa aktar.
-- **KPSS / Mezuniyet PDF'inden Otomatik Profil Doldurma + Çoklu Profil:** ÖSYM KPSS/ALES/YDS sonuç PDF'ini veya e-Devlet Mezuniyet Belgesi PDF'ini tek tıkla seç (veya sürükleyip bırak) — puanların, bölümün, eğitim düzeyin ve doğum yılın otomatik dolsun. Birden fazla profil oluşturup tek tıkla geçiş yap.
-- **Düzeltme / Ek Süre / Mülakat & Sonuç Takip Uyarıları:** Favori veya başvurduğun ilanlarla ilgili yeni bir süre uzatımı, düzeltme, iptal, sözlü sınav veya sonuç listesi yayınlandığında otomatik eşleştirilir, ana pencerede sarı uyarı bandında ve `Evrak & Takip` sekmesinde gösterilir, anında bildirim atılır.
-- **Mobil Web Uygulaması (PWA) & Uygulama İçi Canlı Sunucu:** Ayarlar'dan tek tıkla Mobil Web Sunucusunu başlat, aynı Wi-Fi veya Tailscale ağındaki telefondan açıp **Ana Ekrana Ekle** diyerek ilanları, evrak listesini ve AI sohbeti telefonundan yönet.
-- **Telegram Bot, Discord Webhook, ntfy ve COSMIC Masaüstü Bildirimleri:** Masaüstü `libnotify` bildirimlerine ek olarak Telegram Bot, Discord Webhook ve `ntfy` kanallarına zengin formatlı uyarılar ve tek tıkla çoklu kanal testi.
-- **9 Resmi Kamu Kaynağı (Hepsi Dahil):**
+- **Türkiye Mezuniyet Bölümleri Kataloğu & Listeden Seçerek Ekleme (510 Bölüm):** `Profilim` sekmesinde tüm Lise, Ön Lisans (MYO) ve Lisans bölümlerinden aranabilir açılır liste veya çoklu seçim penceresi (`Tüm Bölümler...`) ile seçip ekle; seçtiğin bölümlere karşılık gelen ÖSYM KPSS nitelik kodları canlı olarak önizlenir.
+- **Kapsamlı ÖSYM KPSS Nitelik Kodu Sözlüğü (182 Resmi Kod):** Hem `Kamu İlanları` hem `Profilim` sekmesinden açılan sözlükte ister kod (`4531`, `3249`, `4001`, `6225`), ister bölüm/şart adıyla ara; tek tıkla kodu kopyala, ilanlarda filtrele veya bölümü profiline ekle.
+- **12 Resmi Kamu Kaynağı (Hepsi Dahil):**
+  - **TÜBİTAK Kariyer (`kariyer.tubitak.gov.tr`)** — AR-GE araştırmacı, uzman ve teknisyen ilanları + duyuru takibi
+  - **Sağlık Bakanlığı YHGM (`yhgm.saglik.gov.tr`)** — sözleşmeli sağlık personeli, sürekli işçi, müfettiş ve PDF duyuruları
+  - **MSB Personel Temin / PERTEM (`personeltemin.msb.gov.tr`)** — memur, işçi, subay/astsubay temin ilanları ve PDF kılavuzları
   - **Kariyer Kapısı (`kariyerkapisi.gov.tr`)** — resmi RSS akışı + detay ve alt pozisyon API'si
   - **T.C. Resmî Gazete (`resmigazete.gov.tr`)** — Çeşitli İlanlar PDF duyuruları + otomatik ihale/imar elemesi
   - **İŞKUR Kamu İş İlanları (`esube.iskur.gov.tr`)** — daimi/geçici kamu işçi ve büro işçisi ilanları
@@ -19,9 +18,15 @@
   - **ÇŞİDB Yerel Yönetimler (`yerelyonetimler.csb.gov.tr`)** — belediye memur, zabıta, itfaiye ve mühendis alımları
   - **Adalet Bakanlığı PGM (`pgm.adalet.gov.tr`)** — sözleşmeli mühendis, bilişim, zabıt katibi ve mülakat/sonuç duyuruları
   - **SBB Kamu İlan Portalı (`kamuilan.sbb.gov.tr`)** ve **Basın İlan Kurumu (`ilan.gov.tr`)** — doğrudan PDF/OCR destekli
+- **Tek Bakışta Kadro Özet Rozetleri:** Her ilanın karar raporunda, bildirimlerinde, karşılaştırma tablosunda ve mobil PWA'da **Mülakat (Yok / Var)**, **Kontenjan**, **Başvuru Kanalı** (Kariyer Kapısı / İŞKUR / ÖSYM / Şahsen) ve **Kadro/Sözleşme Tipi** (4/B, 657 Kadrolu, 4/D Sürekli İşçi, 375 KHK Bilişim, Akademik) renkli rozetler olarak otomatik çıkarılır.
+- **Karşılaştırma Matrisi & Aylık Başvuru Takvimi Sekmesi:** Başvurabileceğin ve favorilediğin ilanları mülakat, kontenjan, KPSS, evrak durumu ve kalan güne göre yan yana kıyasla; interaktif aylık takvimde kapanış günlerini renk kodlu gör ve `.ics` olarak dışa aktar.
+- **KPSS / Mezuniyet PDF'inden Otomatik Profil Doldurma + Çoklu Profil:** ÖSYM KPSS/ALES/YDS sonuç PDF'ini veya e-Devlet Mezuniyet Belgesi PDF'ini tek tıkla seç (veya sürükleyip bırak) — puanların, bölümün, eğitim düzeyin ve doğum yılın otomatik dolsun. Birden fazla profil oluşturup tek tıkla geçiş yap.
+- **Düzeltme / Ek Süre / Mülakat & Sonuç Takip Uyarıları:** Favori veya başvurduğun ilanlarla ilgili yeni bir süre uzatımı, düzeltme, iptal, sözlü sınav veya sonuç listesi yayınlandığında otomatik eşleştirilir, ana pencerede sarı uyarı bandında ve `Evrak & Takip` sekmesinde gösterilir, anında bildirim atılır.
+- **Mobil Web Uygulaması (PWA) & Uygulama İçi Canlı Sunucu:** Ayarlar'dan tek tıkla Mobil Web Sunucusunu başlat, aynı Wi-Fi veya Tailscale ağındaki telefondan açıp **Ana Ekrana Ekle** diyerek ilanları, evrak listesini ve AI sohbeti telefonundan yönet.
+- **Telegram Bot, Discord Webhook, ntfy ve COSMIC Masaüstü Bildirimleri:** Masaüstü `libnotify` bildirimlerine ek olarak Telegram Bot, Discord Webhook ve `ntfy` kanallarına zengin formatlı uyarılar ve tek tıkla çoklu kanal testi.
 - **Tek Tıkla Uygulama İçi Güncelleme (`↑ Güncelleme Var`):** GitHub'dan yeni sürümleri ve `main` commit'lerini otomatik algılar; profilini ve veritabanını koruyarak tek tıkla güncelleyip yeniden başlatır.
 - **Kesin İkili Uygunluk (Yüzdelik Skor / "Kısmen Uygun" Yok):** 7 zorunlu şart kapısı + Python sert doğrulamalı yerel Ollama (`qwen3.5:9b`, `qwen3:8b`, `qwen2.5:7b` vb. otomatik seçim + `think: false`) ile yalnızca **✓ Başvurabilirsin**, **✕ Uygun Değil** veya **? Metin Eksik** kararı verir.
-- **Türkçe OCR, ÖSYM Nitelik Kodları & Evrak/Sohbet Takibi:** Taranmış PDF'lerde otomatik `tesseract -l tur`, ÖSYM nitelik kodu çözümleme, tiklenebilir evrak kontrol listesi, **İlana Sor (AI)** sohbeti ve 3g/1g son başvuru hatırlatıcısı.
+- **Türkçe OCR & Evrak/Sohbet Takibi:** Taranmış PDF'lerde otomatik `tesseract -l tur`, tiklenebilir evrak kontrol listesi, **İlana Sor (AI)** sohbeti ve 3g/1g son başvuru hatırlatıcısı.
 
 ---
 

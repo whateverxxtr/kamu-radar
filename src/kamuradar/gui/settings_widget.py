@@ -117,12 +117,15 @@ class SettingsWidget(QWidget):
         layout.addWidget(ollama_group)
 
         # --- Group 2: Sources & PDF OCR ---
-        src_group = QGroupBox("Taranacak Resmi Kamu İlanı Siteleri (9 Kaynak), Tarih Filtresi ve Türkçe OCR")
+        all_scrapers = get_all_scrapers()
+        src_group = QGroupBox(
+            f"Taranacak Resmi Kamu İlanı Siteleri ({len(all_scrapers)} Kaynak), Tarih Filtresi ve Türkçe OCR"
+        )
         src_layout = QVBoxLayout(src_group)
         src_layout.setSpacing(6)
 
         self.source_checks: dict[str, QCheckBox] = {}
-        for scraper in get_all_scrapers():
+        for scraper in all_scrapers:
             cb = QCheckBox(f"{scraper.display_name} — {scraper.description}")
             cb.setChecked(True)
             self.source_checks[scraper.source_id] = cb
