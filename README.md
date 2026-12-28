@@ -36,27 +36,14 @@
 
 ---
 
-## CachyOS COSMIC Kurulumu (Eski Sürümü Otomatik Temizler)
+## Linux / CachyOS COSMIC Tek Komutla Kurulum
 
-### 1. İndir ve Kur
-
-```bash
-rm -rf ~/kamu-radar && git clone https://github.com/whateverxxtr/kamu-radar.git ~/kamu-radar && cd ~/kamu-radar && ./install_cachyos.sh
-```
-*(Eski sürüm otomatik kaldırılır; profilin ve kayıtlı veritabanın korunur. Bundan sonraki güncellemeler için terminalde `kamuradar update` yazman veya uygulama içindeki **"Şimdi Güncelle"** butonuna basman yeterli!)*
-
-*(Opsiyonel — taranmış görsel PDF'ler için Türkçe OCR)*:
-```bash
-sudo pacman -S --needed tesseract tesseract-data-tur poppler
-```
-
-### 2. Ollama Kurulumu (henüz kurulu değilse)
+Kurulum scripti (**CachyOS / Arch**, **Ubuntu / Debian**, **Fedora**, **openSUSE** destekli) eski sürümü temizler, gerekli tüm Linux paketlerini (`qt6-wayland`, `xcb-util-cursor`, `libnotify`, `xdg-utils`, Türkçe PDF OCR için `tesseract` + `tesseract-data-tur` + `poppler` ve GPU algılamalı `ollama` + servis + ilk Türkçe Qwen modeli) **otomatik kurar** ve profil/veritabanını korur:
 
 ```bash
-sudo pacman -S --needed ollama   # NVIDIA: ollama-cuda | AMD: ollama-rocm
-sudo systemctl enable --now ollama
-ollama pull qwen2.5:7b
+rm -rf ~/kamu-radar && git clone https://github.com/whateverxxtr/kamu-radar.git ~/kamu-radar && cd ~/kamu-radar && ./install.sh
 ```
+*(Eski CachyOS kısayolu `./install_cachyos.sh` da aynı şekilde çalışır. Ollama'yı atlamak için `--skip-ollama`, veritabanını sıfırlamak için `--purge-data` kullanabilirsin. İlk kurulumdan sonraki tüm güncellemeler için uygulama içindeki yeşil **`↑ Güncelleme Var`** tuşuna tek tık yeterlidir!)*
 
 ---
 
