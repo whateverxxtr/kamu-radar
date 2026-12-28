@@ -225,8 +225,9 @@ QSplitter::handle {
 
 VERDICT_COLORS = {
     "uygun": ("#22c55e", "#052e16"),
-    "kismen_uygun": ("#f59e0b", "#451a03"),
-    "belirsiz": ("#38bdf8", "#082f49"),
-    "uygun_degil": ("#ef4444", "#450a0a"),
+    "uygun_degil": ("#f87171", "#450a0a"),
+    "kontrol_et": ("#38bdf8", "#082f49"),
     "bekliyor": ("#94a3b8", "#1e293b"),
+    "kismen_uygun": ("#38bdf8", "#082f49"),
+    "belirsiz": ("#38bdf8", "#082f49"),
 }

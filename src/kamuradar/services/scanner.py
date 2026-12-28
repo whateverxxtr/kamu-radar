@@ -102,7 +102,7 @@ class ScanService:
             analysis = engine.analyze(job, profile)
             self.db.save_analysis(analysis)
             analyzed_count += 1
-            if analysis.verdict in ("uygun", "kismen_uygun"):
+            if analysis.verdict == "uygun":
                 eligible_count += 1
 
         # Send desktop/ntfy notifications for newly matched active postings

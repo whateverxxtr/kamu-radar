@@ -40,8 +40,8 @@ class ProfileWidget(QWidget):
         outer.setSpacing(10)
 
         intro = QLabel(
-            "Profilini ne kadar net doldurursan yerel Ollama yapay zekası kamu ilanlarındaki "
-            "özel şartları (bölüm, KPSS taban puanı, yaş, sertifika, şehir) o kadar isabetli eşleştirir."
+            "Eğitim düzeyi, bölüm, KPSS, YDS/ALES, yaş ve özel kotalar KESİN eleme kuralı olarak kullanılır: "
+            "tek bir zorunlu şart bile tutmazsa ilan 'Uygun Değil' sayılır, tüm şartlar tutarsa 'Başvurabilirsin' olarak işaretlenir."
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #94a3b8; padding-bottom: 4px;")
@@ -109,7 +109,7 @@ class ProfileWidget(QWidget):
         grid.addWidget(exam_group, 0, 1)
 
         # --- Group 3: Personal & Location ---
-        pers_group = QGroupBox("Kişisel Şartlar ve Şehir Tercihi")
+        pers_group = QGroupBox("Kişisel Şartlar, Özel Kotalar ve Şehir Tercihi")
         pers_form = QFormLayout(pers_group)
         pers_form.setSpacing(8)
 
@@ -142,6 +142,11 @@ class ProfileWidget(QWidget):
         self.cities_edit = QLineEdit()
         self.cities_edit.setPlaceholderText("Boş bırakılırsa Tüm Türkiye (ör: Ankara, İstanbul, İzmir)")
         pers_form.addRow("Tercih Edilen Şehirler:", self.cities_edit)
+
+        self.disabled_quota_cb = QCheckBox("Engelli kadrolarına (EKPSS / Engelli İşçi) başvurabilirim")
+        self.exconvict_quota_cb = QCheckBox("Eski Hükümlü / TMY kadrolarına başvurabilirim")
+        pers_form.addRow("Özel Kotalar:", self.disabled_quota_cb)
+        pers_form.addRow("", self.exconvict_quota_cb)
 
         grid.addWidget(pers_group, 1, 0)
 
@@ -251,6 +256,8 @@ class ProfileWidget(QWidget):
             self.military_combo.setCurrentIndex(m_idx)
 
         self.cities_edit.setText(", ".join(profile.preferred_cities))
+        self.disabled_quota_cb.setChecked(bool(profile.eligible_for_disabled_quota))
+        self.exconvict_quota_cb.setChecked(bool(profile.eligible_for_exconvict_quota))
 
         targets = set(profile.target_categories or [c for c, _ in JOB_CATEGORIES])
         for code, cb in self.cat_checks.items():
@@ -300,6 +307,8 @@ class ProfileWidget(QWidget):
             target_categories=selected_cats or [c for c, _ in JOB_CATEGORIES],
             certificates_and_licenses=parse_csv_items(self.certs_edit.text()),
             experience_years=self.exp_spin.value(),
+            eligible_for_disabled_quota=self.disabled_quota_cb.isChecked(),
+            eligible_for_exconvict_quota=self.exconvict_quota_cb.isChecked(),
             include_keywords=parse_csv_items(self.include_edit.text()),
             exclude_keywords=parse_csv_items(self.exclude_edit.text()),
             extra_notes=self.notes_edit.toPlainText().strip(),

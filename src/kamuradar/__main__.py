@@ -38,14 +38,14 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--limit", type=int, default=40, help="Analiz edilecek üst ilan limiti")
 
     list_p = sub.add_parser("list", help="Kayıtlı ilanları terminalde listele")
-    list_p.add_argument("--eligible", action="store_true", help="Yalnızca uygun ve kısmen uygun ilanlar")
+    list_p.add_argument("--eligible", action="store_true", help="Yalnızca başvurabileceğin (uygun) ilanlar")
     list_p.add_argument("--include-expired", action="store_true", help="Süresi geçen ilanları da göster")
     list_p.add_argument("--limit", type=int, default=25, help="Gösterilecek ilan sayısı")
 
     exp_p = sub.add_parser("export", help="Aktif ilanları .ics takvim veya .csv dosyasına aktar")
     exp_p.add_argument("--format", choices=["ics", "csv"], required=True, help="Çıktı formatı")
     exp_p.add_argument("--out", required=True, help="Hedef dosya yolu")
-    exp_p.add_argument("--eligible", action="store_true", help="Yalnızca uygun/kısmen uygun ilanlar")
+    exp_p.add_argument("--eligible", action="store_true", help="Yalnızca başvurabileceğin (uygun) ilanlar")
     exp_p.add_argument("--include-expired", action="store_true", help="Süresi geçen ilanları da ekle")
 
     srv_p = sub.add_parser("serve", help="Mobil uygulama entegrasyonu için yerel REST API sunucusunu başlat")
@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "list":
-        verdict = "uygun_ve_kismen" if args.eligible else None
+        verdict = "uygun" if args.eligible else None
         items = db.list_jobs(
             verdict=verdict,
             active_only=not args.include_expired,
@@ -100,16 +100,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         for item in items:
             v = item.analysis.verdict if item.analysis else "bekliyor"
-            sc = item.analysis.score if item.analysis else 0
             label = VERDICT_LABELS.get(v, v)
             inst = f"{item.job.institution} — " if item.job.institution else ""
             dead = f" [Son: {item.job.deadline or item.job.deadline_iso}]" if (item.job.deadline or item.job.deadline_iso) else ""
-            print(f"[{label:12s} %{sc:3d}] {inst}{item.job.title}{dead}")
-            print(f"               {item.job.url}")
+            print(f"[{label:15s}] {inst}{item.job.title}{dead}")
+            if item.analysis and v == "uygun_degil" and item.analysis.reasons_against:
+                print(f"                  Elenme: {item.analysis.reasons_against[0]}")
+            print(f"                  {item.job.url}")
         return 0
 
     if cmd == "export":
-        verdict = "uygun_ve_kismen" if args.eligible else None
+        verdict = "uygun" if args.eligible else None
         items = db.list_jobs(
             verdict=verdict,
             active_only=not args.include_expired,
@@ -142,9 +143,9 @@ def main(argv: list[str] | None = None) -> int:
         ok, msg, models = OllamaClient(settings.ollama_url).health_check()
         print(f"Veritabanı : {db.db_path}")
         print(
-            f"Aktif İlan : Toplam {stats['total']} | Uygun {stats['uygun']} | "
-            f"Kısmen {stats['kismen_uygun']} | Favori {stats['favori']} | "
-            f"Başvuruldu {stats['basvuruldu']} (Gizlenen süresi geçmiş: {stats['expired']})"
+            f"Aktif İlan : Toplam {stats['total']} | Başvurabilirsin {stats['uygun']} | "
+            f"Metin Eksik {stats['kontrol_et']} | Uygun Değil {stats['uygun_degil']} | "
+            f"Favori {stats['favori']} (Süresi geçmiş gizli: {stats['expired']})"
         )
         print(f"Ollama     : {'AKTİF' if ok else 'KAPALI'} — {msg}")
         print(f"Türkçe OCR : {'HAZIR (tesseract+poppler)' if is_ocr_available() else 'Opsiyonel (tesseract tesseract-data-tur poppler kurulu değil)'}")

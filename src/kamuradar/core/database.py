@@ -82,6 +82,8 @@ CREATE TABLE IF NOT EXISTS analyses (
     reasons_against_json TEXT NOT NULL DEFAULT '[]',
     required_documents_json TEXT NOT NULL DEFAULT '[]',
     osym_codes_json TEXT NOT NULL DEFAULT '[]',
+    checks_json TEXT NOT NULL DEFAULT '{}',
+    evidence_quote TEXT NOT NULL DEFAULT '',
     extracted_deadline TEXT NOT NULL DEFAULT '',
     extracted_kpss TEXT NOT NULL DEFAULT '',
     model_used TEXT NOT NULL DEFAULT '',
@@ -117,6 +119,8 @@ _JOB_MIGRATIONS = (
 _ANALYSIS_MIGRATIONS = (
     ("required_documents_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("osym_codes_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("checks_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("evidence_quote", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -150,6 +154,12 @@ class Database:
         for col, col_def in _ANALYSIS_MIGRATIONS:
             if col not in ana_cols:
                 conn.execute(f"ALTER TABLE analyses ADD COLUMN {col} {col_def}")
+
+        # Convert any legacy fuzzy v0.1/v0.2 verdicts ('kismen_uygun', 'belirsiz') to re-analyze cleanly
+        conn.execute(
+            "UPDATE analyses SET verdict = 'bekliyor', model_used = 'prefilter-only' "
+            "WHERE verdict IN ('kismen_uygun', 'belirsiz')"
+        )
 
         # Backfill deadline_iso for any previously saved rows that only had raw deadline text
         rows = conn.execute(
@@ -323,6 +333,7 @@ class Database:
                 SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
                        a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
                        a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+                       a.checks_json, a.evidence_quote,
                        a.extracted_deadline, a.extracted_kpss,
                        a.model_used, a.analyzed_at, a.raw_response
                 FROM jobs j
@@ -358,12 +369,11 @@ class Database:
             clauses.append("j.user_status = ?")
             params.append(user_status)
         if active_only and user_status not in ("basvuruldu", "gizli"):
-            # Show ongoing or not-yet-started deadlines (deadline_iso >= today) or unknown deadline ('')
             clauses.append("(j.deadline_iso = '' OR j.deadline_iso >= ?)")
             params.append(today_iso)
         if verdict:
-            if verdict == "uygun_ve_kismen":
-                clauses.append("a.verdict IN ('uygun', 'kismen_uygun')")
+            if verdict in ("uygun", "uygun_ve_kismen"):
+                clauses.append("a.verdict = 'uygun'")
             elif verdict == "bekliyor":
                 clauses.append("(a.verdict IS NULL OR a.verdict = 'bekliyor')")
             else:
@@ -387,6 +397,7 @@ class Database:
             SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
                    a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
                    a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+                   a.checks_json, a.evidence_quote,
                    a.extracted_deadline, a.extracted_kpss,
                    a.model_used, a.analyzed_at, a.raw_response
             FROM jobs j
@@ -395,13 +406,11 @@ class Database:
             ORDER BY
                 CASE a.verdict
                     WHEN 'uygun' THEN 0
-                    WHEN 'kismen_uygun' THEN 1
-                    WHEN 'belirsiz' THEN 2
-                    WHEN 'bekliyor' THEN 3
-                    WHEN 'uygun_degil' THEN 4
-                    ELSE 3
+                    WHEN 'kontrol_et' THEN 1
+                    WHEN 'bekliyor' THEN 2
+                    WHEN 'uygun_degil' THEN 3
+                    ELSE 2
                 END ASC,
-                COALESCE(a.score, 0) DESC,
                 CASE WHEN j.deadline_iso = '' THEN '9999-12-31' ELSE j.deadline_iso END ASC,
                 j.first_seen_at DESC
             LIMIT ?
@@ -456,9 +465,9 @@ class Database:
                 INSERT INTO analyses(
                     job_id, verdict, score, prefilter_score, prefilter_notes_json,
                     matched_positions_json, summary, reasons_for_json, reasons_against_json,
-                    required_documents_json, osym_codes_json,
+                    required_documents_json, osym_codes_json, checks_json, evidence_quote,
                     extracted_deadline, extracted_kpss, model_used, analyzed_at, raw_response
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     verdict = excluded.verdict,
                     score = excluded.score,
@@ -470,6 +479,8 @@ class Database:
                     reasons_against_json = excluded.reasons_against_json,
                     required_documents_json = excluded.required_documents_json,
                     osym_codes_json = excluded.osym_codes_json,
+                    checks_json = excluded.checks_json,
+                    evidence_quote = excluded.evidence_quote,
                     extracted_deadline = excluded.extracted_deadline,
                     extracted_kpss = excluded.extracted_kpss,
                     model_used = excluded.model_used,
@@ -488,6 +499,8 @@ class Database:
                     json.dumps(analysis.reasons_against, ensure_ascii=False),
                     json.dumps(analysis.required_documents, ensure_ascii=False),
                     json.dumps(analysis.osym_codes, ensure_ascii=False),
+                    json.dumps(analysis.checks, ensure_ascii=False),
+                    analysis.evidence_quote,
                     analysis.extracted_deadline,
                     analysis.extracted_kpss,
                     analysis.model_used,
@@ -507,7 +520,6 @@ class Database:
                     (analysis.extracted_deadline, iso, iso, analysis.job_id),
                 )
 
-            # Seed job checklist automatically if empty and analysis found required documents
             if analysis.required_documents:
                 row = conn.execute(
                     "SELECT checklist_json FROM jobs WHERE id = ?", (analysis.job_id,)
@@ -580,19 +592,18 @@ class Database:
 
     def get_unnotified_eligible_jobs(
         self,
-        verdicts: list[str],
-        min_score: int,
+        verdicts: list[str] | None = None,
+        min_score: int = 0,
         *,
         today: date | None = None,
     ) -> list[JobWithAnalysis]:
-        if not verdicts:
-            return []
+        # Strictly notify ONLY verified eligible ('uygun') active jobs
         today_iso = (today or date.today()).isoformat()
-        placeholders = ",".join("?" for _ in verdicts)
-        sql = f"""
+        sql = """
             SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
                    a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
                    a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+                   a.checks_json, a.evidence_quote,
                    a.extracted_deadline, a.extracted_kpss,
                    a.model_used, a.analyzed_at, a.raw_response
             FROM jobs j
@@ -600,12 +611,11 @@ class Database:
             WHERE j.notified_at IS NULL
               AND j.user_status != 'gizli'
               AND (j.deadline_iso = '' OR j.deadline_iso >= ?)
-              AND a.verdict IN ({placeholders})
-              AND a.score >= ?
-            ORDER BY a.score DESC, j.first_seen_at DESC
+              AND a.verdict = 'uygun'
+            ORDER BY j.first_seen_at DESC
         """
         with self._connect() as conn:
-            rows = conn.execute(sql, [today_iso, *verdicts, int(min_score)]).fetchall()
+            rows = conn.execute(sql, (today_iso,)).fetchall()
             return [self._row_to_job_with_analysis(r) for r in rows]
 
     def get_jobs_needing_deadline_reminder(
@@ -614,10 +624,6 @@ class Database:
         thresholds: tuple[int, ...] = (3, 1),
         today: date | None = None,
     ) -> list[tuple[JobWithAnalysis, int, int]]:
-        """Find favorite/eligible active jobs within 3 days or 1 day of deadline.
-
-        Returns list of (JobWithAnalysis, days_remaining, threshold_triggered).
-        """
         ref = today or date.today()
         today_iso = ref.isoformat()
         with self._connect() as conn:
@@ -626,6 +632,7 @@ class Database:
                 SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
                        a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
                        a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+                       a.checks_json, a.evidence_quote,
                        a.extracted_deadline, a.extracted_kpss,
                        a.model_used, a.analyzed_at, a.raw_response
                 FROM jobs j
@@ -646,7 +653,6 @@ class Database:
             if rem is None or rem < 0:
                 continue
             reminded = set(item.job.deadline_reminded_days)
-            # Trigger the tightest applicable threshold (1 day takes precedence over 3 days)
             for th in sorted(thresholds):
                 if rem <= th and th not in reminded:
                     results.append((item, rem, th))
@@ -671,11 +677,19 @@ class Database:
                 """,
                 active_args,
             ).fetchone()[0]
-            kismen = conn.execute(
+            kontrol = conn.execute(
                 f"""
                 SELECT COUNT(*) FROM jobs j
                 JOIN analyses a ON a.job_id = j.id
-                WHERE j.user_status != 'gizli' {active_sql} AND a.verdict = 'kismen_uygun'
+                WHERE j.user_status != 'gizli' {active_sql} AND a.verdict = 'kontrol_et'
+                """,
+                active_args,
+            ).fetchone()[0]
+            uygun_degil = conn.execute(
+                f"""
+                SELECT COUNT(*) FROM jobs j
+                JOIN analyses a ON a.job_id = j.id
+                WHERE j.user_status != 'gizli' {active_sql} AND a.verdict = 'uygun_degil'
                 """,
                 active_args,
             ).fetchone()[0]
@@ -697,7 +711,9 @@ class Database:
             return {
                 "total": int(total),
                 "uygun": int(uygun),
-                "kismen_uygun": int(kismen),
+                "kontrol_et": int(kontrol),
+                "uygun_degil": int(uygun_degil),
+                "kismen_uygun": 0,
                 "expired": int(expired),
                 "yeni": int(yeni),
                 "favori": int(favori),
@@ -795,6 +811,8 @@ class Database:
                 prefilter_score=int(row["prefilter_score"] or 0),
                 prefilter_notes=json.loads(row["prefilter_notes_json"] or "[]"),
                 matched_positions=json.loads(row["matched_positions_json"] or "[]"),
+                evidence_quote=row["evidence_quote"] or "",
+                checks=json.loads(row["checks_json"] or "{}"),
                 summary=row["a_summary"] or "",
                 reasons_for=json.loads(row["reasons_for_json"] or "[]"),
                 reasons_against=json.loads(row["reasons_against_json"] or "[]"),

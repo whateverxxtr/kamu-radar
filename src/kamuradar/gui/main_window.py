@@ -39,6 +39,7 @@ from kamuradar import __app_name__, __version__
 from kamuradar.core.database import Database
 from kamuradar.core.models import (
     APPLICATION_STAGES,
+    CHECK_LABELS,
     JOB_CATEGORIES,
     USER_STATUS_LABELS,
     VERDICT_LABELS,
@@ -120,10 +121,10 @@ class MainWindow(QMainWindow):
         header.addSpacing(10)
 
         self.stat_total = self._make_stat_card("Aktif", "0", "#cbd5e1")
-        self.stat_uygun = self._make_stat_card("Uygun", "0", "#22c55e")
-        self.stat_kismen = self._make_stat_card("Kısmen", "0", "#f59e0b")
-        self.stat_favori = self._make_stat_card("Favori", "0", "#38bdf8")
-        for card in (self.stat_total, self.stat_uygun, self.stat_kismen, self.stat_favori):
+        self.stat_uygun = self._make_stat_card("Başvurabilirsin", "0", "#22c55e")
+        self.stat_kontrol = self._make_stat_card("Metin Eksik", "0", "#38bdf8")
+        self.stat_favori = self._make_stat_card("Favori", "0", "#f59e0b")
+        for card in (self.stat_total, self.stat_uygun, self.stat_kontrol, self.stat_favori):
             header.addWidget(card)
 
         header.addStretch()
@@ -154,7 +155,7 @@ class MainWindow(QMainWindow):
         ob_layout = QHBoxLayout(self.onboarding_bar)
         ob_layout.setContentsMargins(8, 4, 8, 4)
         ob_lbl = QLabel(
-            "Profilin henüz tanımlanmadı. Bölümünü, KPSS puanlarını ve tercihlerini girerek Ollama'nın sana özel ilanları seçmesini sağla."
+            "Profilin henüz tanımlanmadı. Bölümünü, KPSS puanlarını ve tercihlerini girerek kesin 'Başvurabilirsin / Uygun Değil' kontrolünü başlat."
         )
         ob_lbl.setStyleSheet("color: #dbeafe; border: none;")
         ob_btn = QPushButton("Profilimi Doldur")
@@ -225,11 +226,9 @@ class MainWindow(QMainWindow):
         flt.addWidget(self.search_edit, 2)
 
         self.verdict_filter = QComboBox()
-        self.verdict_filter.addItem("Tüm Uygunluklar", "")
-        self.verdict_filter.addItem("Uygun + Kısmen Uygun", "uygun_ve_kismen")
-        self.verdict_filter.addItem("Sadece Uygun", "uygun")
-        self.verdict_filter.addItem("Kısmen Uygun", "kismen_uygun")
-        self.verdict_filter.addItem("İncelenmeli (Belirsiz)", "belirsiz")
+        self.verdict_filter.addItem("Tüm Kararlar", "")
+        self.verdict_filter.addItem("Sadece Başvurabilirsin", "uygun")
+        self.verdict_filter.addItem("Metin Eksik (Kontrol Et)", "kontrol_et")
         self.verdict_filter.addItem("Uygun Değil", "uygun_degil")
         self.verdict_filter.addItem("Analiz Bekliyor", "bekliyor")
         self.verdict_filter.currentIndexChanged.connect(self.refresh_jobs_table)
@@ -260,14 +259,19 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(flt)
 
-        # Row 2: Active-only checkbox + export actions
+        # Row 2: Active-only + Eligible-only quick toggles + export buttons
         sub_bar = QHBoxLayout()
-        sub_bar.setSpacing(10)
+        sub_bar.setSpacing(14)
 
-        self.active_only_cb = QCheckBox("Süresi Geçenleri Gizle (devam eden ve başlamamış ilanlar)")
+        self.active_only_cb = QCheckBox("Süresi Geçenleri Gizle")
         self.active_only_cb.setChecked(True)
         self.active_only_cb.stateChanged.connect(self._on_active_only_toggled)
         sub_bar.addWidget(self.active_only_cb)
+
+        self.only_eligible_cb = QCheckBox("Sadece Başvurabileceklerimi Göster")
+        self.only_eligible_cb.setStyleSheet("color: #86efac; font-weight: 700;")
+        self.only_eligible_cb.stateChanged.connect(self.refresh_jobs_table)
+        sub_bar.addWidget(self.only_eligible_cb)
 
         sub_bar.addStretch()
 
@@ -281,12 +285,12 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(sub_bar)
 
-        # Splitter: table on left, 4-tab detail pane on right
+        # Splitter: 5-column table on left (NO % score!), 4-tab detail pane on right
         splitter = QSplitter(Qt.Orientation.Horizontal)
 
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
-            ["Uygunluk", "Skor", "Kurum / İlan Başlığı", "Kadro", "Son Başvuru", "Durum"]
+            ["Karar", "Kurum / İlan Başlığı", "Kadro", "Son Başvuru", "Durum"]
         )
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -298,11 +302,10 @@ class MainWindow(QMainWindow):
 
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hh.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
 
         self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
         self.table.cellDoubleClicked.connect(lambda _r, _c: self._open_selected_url())
@@ -340,27 +343,23 @@ class MainWindow(QMainWindow):
 
         self.detail_tabs = QTabWidget()
 
-        # Sub-tab 1: AI Eligibility Report
         self.report_browser = QTextBrowser()
         self.report_browser.setOpenExternalLinks(True)
         self.report_browser.setHtml(
             "<div style='color:#94a3b8; padding: 20px;'>"
             "<h3>İlan Seçilmedi</h3>"
-            "<p>Soldaki listeden bir kamu ilanı seçerek Ollama uygunluk raporunu, ÖSYM kodlarını, "
-            "evrak kontrol listesini inceleyebilir ve ilan hakkında soru sorabilirsin.</p>"
+            "<p>Soldaki listeden bir kamu ilanı seçerek kesin <b>Başvurabilirsin / Uygun Değil</b> kararını, "
+            "7 şart kontrol tablosunu, ÖSYM kodlarını ve evrak listesini görebilirsin.</p>"
             "</div>"
         )
-        self.detail_tabs.addTab(self.report_browser, "AI Raporu")
+        self.detail_tabs.addTab(self.report_browser, "AI Karar Raporu")
 
-        # Sub-tab 2: Application & Document Checklist
         self.tracking_tab = self._build_tracking_tab()
         self.detail_tabs.addTab(self.tracking_tab, "Evrak && Takip")
 
-        # Sub-tab 3: Interactive Job Chat ("Bu İlana Sor")
         self.chat_tab = self._build_chat_tab()
         self.detail_tabs.addTab(self.chat_tab, "İlana Sor (AI)")
 
-        # Sub-tab 4: Full Raw Text / PDF
         self.raw_text_view = QPlainTextEdit()
         self.raw_text_view.setReadOnly(True)
         self.raw_text_view.setPlaceholderText("Seçili ilanın tam metni / PDF / OCR içeriği burada görünür.")
@@ -508,7 +507,7 @@ class MainWindow(QMainWindow):
         if last_log:
             self.status_lbl.setText(
                 f"Son tarama: {last_log['finished_at'][:19].replace('T', ' ')} UTC • "
-                f"{last_log['total_fetched']} ilan çekildi, {last_log['eligible_count']} uygun."
+                f"{last_log['total_fetched']} aktif ilan, {last_log['eligible_count']} başvurabilirsin."
             )
 
     # --- Data & Refresh ---
@@ -526,12 +525,12 @@ class MainWindow(QMainWindow):
         stats = self.db.get_stats(active_only=active_only)
         self.stat_total.val_label.setText(str(stats["total"]))  # type: ignore[attr-defined]
         self.stat_uygun.val_label.setText(str(stats["uygun"]))  # type: ignore[attr-defined]
-        self.stat_kismen.val_label.setText(str(stats["kismen_uygun"]))  # type: ignore[attr-defined]
+        self.stat_kontrol.val_label.setText(str(stats["kontrol_et"]))  # type: ignore[attr-defined]
         self.stat_favori.val_label.setText(str(stats["favori"]))  # type: ignore[attr-defined]
-        self.tray.update_badge(stats["uygun"] + stats["kismen_uygun"])
+        self.tray.update_badge(stats["uygun"])
 
     def refresh_jobs_table(self) -> None:
-        verdict = str(self.verdict_filter.currentData() or "") or None
+        verdict = "uygun" if self.only_eligible_cb.isChecked() else (str(self.verdict_filter.currentData() or "") or None)
         category = str(self.category_filter.currentData() or "") or None
         source = str(self.source_filter.currentData() or "") or None
         status_val = str(self.status_filter.currentData() or "active")
@@ -562,18 +561,14 @@ class MainWindow(QMainWindow):
             ana = item.analysis
             v_code = ana.verdict if ana else "bekliyor"
             v_label = VERDICT_LABELS.get(v_code, v_code)
-            score = ana.score if ana else 0
             fg_hex, bg_hex = VERDICT_COLORS.get(v_code, ("#94a3b8", "#1e293b"))
 
-            it_verdict = QTableWidgetItem(v_label)
+            prefix = "✓ " if v_code == "uygun" else ("✕ " if v_code == "uygun_degil" else "")
+            it_verdict = QTableWidgetItem(f"{prefix}{v_label}")
             it_verdict.setForeground(QBrush(QColor(fg_hex)))
             it_verdict.setBackground(QBrush(QColor(bg_hex)))
             it_verdict.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             it_verdict.setData(Qt.ItemDataRole.UserRole, job.id)
-
-            it_score = QTableWidgetItem(f"%{score}" if ana else "-")
-            it_score.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            it_score.setForeground(QBrush(QColor(fg_hex)))
 
             title_display = f"{job.institution} — {job.title}" if job.institution else job.title
             it_title = QTableWidgetItem(title_display)
@@ -593,11 +588,10 @@ class MainWindow(QMainWindow):
             it_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
             self.table.setItem(row_idx, 0, it_verdict)
-            self.table.setItem(row_idx, 1, it_score)
-            self.table.setItem(row_idx, 2, it_title)
-            self.table.setItem(row_idx, 3, it_cat)
-            self.table.setItem(row_idx, 4, it_dead)
-            self.table.setItem(row_idx, 5, it_status)
+            self.table.setItem(row_idx, 1, it_title)
+            self.table.setItem(row_idx, 2, it_cat)
+            self.table.setItem(row_idx, 3, it_dead)
+            self.table.setItem(row_idx, 4, it_status)
 
             if self._selected_job_id is not None and job.id == self._selected_job_id:
                 selected_row = row_idx
@@ -612,6 +606,15 @@ class MainWindow(QMainWindow):
         elif not items:
             self._selected_job_id = None
             self._set_detail_buttons_enabled(False)
+            if self.only_eligible_cb.isChecked():
+                self.report_browser.setHtml(
+                    "<div style='color:#94a3b8; padding:20px;'>"
+                    "<h3>Şu An Kesin Başvurabileceğin İlan Bulunamadı</h3>"
+                    "<p>Tüm aktif ilanlar 7 şart üzerinden sıkı şekilde elendi. "
+                    "<b>Sadece Başvurabileceklerimi Göster</b> işaretini kaldırarak her ilanın "
+                    "neden elendiğini (bölüm, KPSS, YDS, yaş vb.) tek tek görebilirsin.</p>"
+                    "</div>"
+                )
 
     @staticmethod
     def _format_deadline_cell(job, ana, today: date) -> tuple[str, str]:
@@ -662,7 +665,6 @@ class MainWindow(QMainWindow):
         v_code = ana.verdict if ana else "bekliyor"
         v_label = VERDICT_LABELS.get(v_code, v_code)
         fg_hex, bg_hex = VERDICT_COLORS.get(v_code, ("#94a3b8", "#1e293b"))
-        score = ana.score if ana else 0
         src_name = SOURCE_NAME_MAP.get(job.source, job.source)
         cat_name = CATEGORY_MAP.get(job.category, job.category)
         deadline = job.deadline or (ana.extracted_deadline if ana else "") or "Belirtilmedi"
@@ -678,14 +680,46 @@ class MainWindow(QMainWindow):
             lis = "".join(f"<li style='margin-bottom:4px; color:{color};'>{esc(x)}</li>" for x in items_list)
             return f"<ul style='margin:4px 0 8px 18px; padding:0;'>{lis}</ul>"
 
+        banner_icon = "✓" if v_code == "uygun" else ("✕" if v_code == "uygun_degil" else "•")
+
+        # 7-gate checks table
+        checks_html = ""
+        if ana and ana.checks:
+            rows_html = ""
+            for key, label in CHECK_LABELS.items():
+                if key not in ana.checks:
+                    continue
+                ok = bool(ana.checks[key])
+                badge = (
+                    "<span style='color:#22c55e; font-weight:700;'>✓ Uygun</span>"
+                    if ok
+                    else "<span style='color:#f87171; font-weight:700;'>✕ Tutmuyor</span>"
+                )
+                rows_html += f"<tr><td style='padding:3px 6px; color:#cbd5e1;'>{esc(label)}</td><td style='padding:3px 6px;'>{badge}</td></tr>"
+            if rows_html:
+                checks_html = (
+                    "<h4 style='color:#38bdf8; margin:12px 0 4px 0;'>Şart Kontrol Tablosu</h4>"
+                    f"<table width='100%' cellspacing='0' cellpadding='2' style='background:#121826; border:1px solid #243045; font-size:12px;'>{rows_html}</table>"
+                )
+
         positions_html = ""
         if ana and ana.matched_positions:
             pills = " ".join(
-                f"<span style='display:inline-block; background:#0c4a6e; color:#e0f2fe; "
+                f"<span style='display:inline-block; background:#052e16; border:1px solid #22c55e; color:#bbf7d0; "
                 f"padding:3px 8px; border-radius:6px; margin:2px 4px 2px 0; font-size:12px;'>{esc(p)}</span>"
                 for p in ana.matched_positions
             )
-            positions_html = f"<h4 style='color:#38bdf8; margin:12px 0 4px 0;'>Eşleşen Pozisyonlar</h4><div>{pills}</div>"
+            positions_html = f"<h4 style='color:#22c55e; margin:12px 0 4px 0;'>Başvurabileceğin Pozisyon(lar)</h4><div>{pills}</div>"
+
+        evidence_html = ""
+        if ana and ana.evidence_quote and v_code == "uygun":
+            evidence_html = (
+                "<div style='background:#0c1e16; border-left:3px solid #22c55e; padding:8px 10px; margin:10px 0; font-size:12px; color:#dcfce7;'>"
+                f"<b>İlandan Kanıt:</b> “{esc(ana.evidence_quote)}”</div>"
+            )
+
+        blockers_title = "Elenme Nedenleri (Neden Başvuramazsın)" if v_code == "uygun_degil" else "Notlar"
+        blockers_color = "#fca5a5" if v_code == "uygun_degil" else "#fde68a"
 
         osym_html = ""
         if ana and ana.osym_codes:
@@ -695,27 +729,20 @@ class MainWindow(QMainWindow):
             )
 
         docs_html = ""
-        if ana and ana.required_documents:
+        if ana and ana.required_documents and v_code == "uygun":
             docs_html = (
                 "<h4 style='color:#38bdf8; margin:12px 0 4px 0;'>Gerekli Belgeler (Evrak & Takip sekmesine aktarıldı)</h4>"
                 + bullet_list(ana.required_documents[:10], "#bae6fd", "")
             )
 
-        notes_html = ""
-        if ana and ana.prefilter_notes:
-            notes_html = (
-                "<h4 style='color:#94a3b8; margin:12px 0 4px 0;'>Ön Eleme / Sistem Notları</h4>"
-                + bullet_list(ana.prefilter_notes, "#94a3b8", "")
-            )
-
-        summary_txt = ana.summary if ana and ana.summary else "Henüz yapay zeka özeti yok."
+        summary_txt = ana.summary if ana and ana.summary else "Henüz analiz edilmedi."
 
         report_html = f"""
         <div style="font-family: 'Inter', 'Noto Sans', sans-serif; color: #e2e8f0; line-height: 1.45;">
             <table width="100%" cellspacing="0" cellpadding="10" style="background-color:{bg_hex}; border:1px solid {fg_hex}; margin-bottom:10px;">
                 <tr>
                     <td>
-                        <span style="font-size:16px; font-weight:800; color:{fg_hex};">{esc(v_label).upper()} &nbsp;•&nbsp; %{score}</span><br/>
+                        <span style="font-size:17px; font-weight:800; color:{fg_hex};">{banner_icon} &nbsp;{esc(v_label).upper()}</span><br/>
                         <span style="font-size:12px; color:#cbd5e1;">Motor: {esc(model_used)}</span>
                     </td>
                 </tr>
@@ -740,21 +767,22 @@ class MainWindow(QMainWindow):
             </table>
 
             <div style="background:#171f2f; border:1px solid #263248; border-radius:8px; padding:10px 12px; margin-bottom:10px;">
-                <div style="font-size:12px; color:#38bdf8; font-weight:700; margin-bottom:4px;">YAPAY ZEKA ÖZETİ</div>
+                <div style="font-size:12px; color:#38bdf8; font-weight:700; margin-bottom:4px;">KARAR ÖZETİ</div>
                 <div>{esc(summary_txt)}</div>
             </div>
 
             {positions_html}
+            {evidence_html}
+            {checks_html}
 
-            <h4 style="color:#22c55e; margin:12px 0 4px 0;">Uyan Şartlar</h4>
-            {bullet_list(ana.reasons_for if ana else [], "#bbf7d0", "Belirgin eşleşme notu yok.")}
+            <h4 style="color:{'#f87171' if v_code == 'uygun_degil' else '#f59e0b'}; margin:12px 0 4px 0;">{esc(blockers_title)}</h4>
+            {bullet_list(ana.reasons_against if ana else [], blockers_color, "Engelleyici şart yok.")}
 
-            <h4 style="color:#f59e0b; margin:12px 0 4px 0;">Eksik / Dikkat Edilmesi Gereken Şartlar</h4>
-            {bullet_list(ana.reasons_against if ana else [], "#fde68a", "Engelleyici şart tespit edilmedi.")}
+            <h4 style="color:#22c55e; margin:12px 0 4px 0;">Sağlanan Şartlar</h4>
+            {bullet_list(ana.reasons_for if ana else [], "#bbf7d0", "Belirgin eşleşme yok.")}
 
             {osym_html}
             {docs_html}
-            {notes_html}
 
             <p style="margin-top:14px; font-size:12px;">
                 <b>Resmî İlan Bağlantısı:</b> <a href="{esc(job.url)}" style="color:#38bdf8;">{esc(job.url)}</a>
@@ -764,7 +792,6 @@ class MainWindow(QMainWindow):
         self.report_browser.setHtml(report_html)
         self.raw_text_view.setPlainText(job.raw_text or job.summary or "")
 
-        # Populate Evrak & Takip tab
         st_idx = self.stage_combo.findData(job.application_stage)
         if st_idx >= 0:
             self.stage_combo.setCurrentIndex(st_idx)
@@ -782,8 +809,6 @@ class MainWindow(QMainWindow):
             self.checklist_widget.addItem(li)
 
         self.user_notes_edit.setPlainText(job.user_notes or "")
-
-        # Render chat transcript for this job
         self._render_chat_transcript()
 
     # --- Checklist & Tracking Handlers ---
@@ -983,7 +1008,7 @@ class MainWindow(QMainWindow):
     def _on_reanalyze_all_finished(self, analyzed: int, eligible: int) -> None:
         self._set_busy(
             False,
-            f"Yeniden analiz bitti: {analyzed} ilan incelendi, {eligible} uygun/kısmen uygun bulundu.",
+            f"Yeniden analiz bitti: {analyzed} ilan incelendi, {eligible} başvurabileceğin ilan bulundu.",
         )
         self.refresh_stats()
         self.refresh_jobs_table()

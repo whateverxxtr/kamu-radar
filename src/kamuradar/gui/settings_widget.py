@@ -161,28 +161,16 @@ class SettingsWidget(QWidget):
         notif_form = QFormLayout(notif_group)
         notif_form.setSpacing(8)
 
-        self.desktop_notif_cb = QCheckBox("Uygun yeni ilan bulunduğunda PC masaüstü bildirimi gönder")
+        self.desktop_notif_cb = QCheckBox(
+            "Yalnızca kesin 'Başvurabilirsin' ilanları bulunduğunda PC bildirimi gönder"
+        )
         self.deadline_rem_cb = QCheckBox(
-            "Favori ve uygun ilanların son başvuru tarihine 3 gün ve 1 gün kala hatırlatma bildirimi gönder"
+            "Favori ve başvurabileceğin ilanların son tarihine 3 gün ve 1 gün kala hatırlatma bildirimi gönder"
         )
         self.tray_cb = QCheckBox("Pencere kapatıldığında sistem tepsisinde arka planda çalışmaya devam et")
         notif_form.addRow("", self.desktop_notif_cb)
         notif_form.addRow("", self.deadline_rem_cb)
         notif_form.addRow("", self.tray_cb)
-
-        verdict_row = QHBoxLayout()
-        self.notify_uygun_cb = QCheckBox("Uygun")
-        self.notify_kismen_cb = QCheckBox("Kısmen Uygun")
-        self.min_score_spin = QSpinBox()
-        self.min_score_spin.setRange(0, 100)
-        self.min_score_spin.setPrefix("%")
-        verdict_row.addWidget(self.notify_uygun_cb)
-        verdict_row.addWidget(self.notify_kismen_cb)
-        verdict_row.addSpacing(16)
-        verdict_row.addWidget(QLabel("Minimum skor:"))
-        verdict_row.addWidget(self.min_score_spin)
-        verdict_row.addStretch()
-        notif_form.addRow("Bildirim Eşiği:", verdict_row)
 
         interval_row = QHBoxLayout()
         self.interval_spin = QSpinBox()
@@ -276,9 +264,6 @@ class SettingsWidget(QWidget):
         self.desktop_notif_cb.setChecked(settings.desktop_notifications)
         self.deadline_rem_cb.setChecked(settings.deadline_reminders)
         self.tray_cb.setChecked(settings.minimize_to_tray)
-        self.notify_uygun_cb.setChecked("uygun" in settings.notify_verdicts)
-        self.notify_kismen_cb.setChecked("kismen_uygun" in settings.notify_verdicts)
-        self.min_score_spin.setValue(settings.min_notify_score)
         self.interval_spin.setValue(settings.scan_interval_minutes)
 
         self.ntfy_url_edit.setText(settings.ntfy_url)
@@ -287,12 +272,6 @@ class SettingsWidget(QWidget):
         self.api_token_edit.setText(settings.api_token)
 
     def build_settings(self) -> AppSettings:
-        verdicts: list[str] = []
-        if self.notify_uygun_cb.isChecked():
-            verdicts.append("uygun")
-        if self.notify_kismen_cb.isChecked():
-            verdicts.append("kismen_uygun")
-
         enabled_sources = [sid for sid, cb in self.source_checks.items() if cb.isChecked()]
 
         return AppSettings(
@@ -304,8 +283,8 @@ class SettingsWidget(QWidget):
             scan_interval_minutes=self.interval_spin.value(),
             resmi_gazete_days=self.rg_days_spin.value(),
             enabled_sources=enabled_sources,
-            notify_verdicts=verdicts or ["uygun"],
-            min_notify_score=self.min_score_spin.value(),
+            notify_verdicts=["uygun"],
+            min_notify_score=100,
             desktop_notifications=self.desktop_notif_cb.isChecked(),
             deadline_reminders=self.deadline_rem_cb.isChecked(),
             hide_expired=self.hide_expired_cb.isChecked(),

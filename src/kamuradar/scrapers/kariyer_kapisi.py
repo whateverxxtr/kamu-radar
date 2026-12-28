@@ -53,6 +53,7 @@ class KariyerKapisiScraper(BaseScraper):
             # Try enriching items with full official API detail + sub-positions.
             # If api.kariyerkapisi.gov.tr is unreachable (e.g. non-TR VPN), trip circuit breaker fast.
             api_available = True
+            api_fail_streak = 0
             postings: list[JobPosting] = []
 
             for idx, item in enumerate(rss_items, start=1):
@@ -64,12 +65,14 @@ class KariyerKapisiScraper(BaseScraper):
                 title = item["title"]
                 category_hint = item["category_hint"]
                 meta: dict[str, object] = {"rss_category": category_hint}
+                enriched = None
 
                 if api_available and guid:
                     if progress and (idx == 1 or idx % 5 == 0):
                         progress(f"Kariyer Kapısı detayları alınıyor ({idx}/{len(rss_items)})...")
                     try:
                         enriched = self._fetch_api_detail(client, guid)
+                        api_fail_streak = 0
                         if enriched:
                             if enriched.get("institution"):
                                 institution = enriched["institution"]
@@ -86,7 +89,9 @@ class KariyerKapisiScraper(BaseScraper):
                             meta["api_enriched"] = True
                             meta["sub_position_count"] = enriched.get("sub_count", 0)
                     except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout):
-                        api_available = False
+                        api_fail_streak += 1
+                        if api_fail_streak >= 2:
+                            api_available = False
                         meta["api_note"] = "api.kariyerkapisi.gov.tr erişilemedi (RSS özeti kullanıldı)"
                     except Exception:
                         meta["api_enriched"] = False

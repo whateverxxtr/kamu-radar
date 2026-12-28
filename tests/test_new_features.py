@@ -149,6 +149,8 @@ def test_v01_database_migration_preserves_data(tmp_path: Path) -> None:
         );
         INSERT INTO jobs(source, external_id, title, url, deadline, first_seen_at, last_seen_at)
         VALUES ('kariyer_kapisi', 'legacy-1', 'Eski Kayıt', 'https://example.com', '15.01.2027', '2026-12-20', '2026-12-20');
+        INSERT INTO analyses(job_id, verdict, score, summary)
+        VALUES (1, 'kismen_uygun', 70, 'Eski bulanık skor');
         """
     )
     conn.commit()
@@ -159,13 +161,16 @@ def test_v01_database_migration_preserves_data(tmp_path: Path) -> None:
     assert item is not None
     assert item.job.deadline_iso == "2027-01-15"
     assert item.job.application_stage == "hazirlik"
+    assert item.analysis is not None
+    assert item.analysis.verdict == "bekliyor"
 
 
 def test_osym_nitelik_kodlari_resolution_and_prefilter() -> None:
     text = (
-        "2026 yılı KPSS-2026/2 tercih kılavuzu: "
-        "Mühendis kadrosu için 4531 ve 6551 ile 7304 nitelik kodları aranmaktadır. "
-        "Ayrıca 4001 kodlu memur kadroları mevcuttur."
+        "2026 yılı KPSS-2026/2 Merkezi Yerleştirme Tercih Kılavuzu yayımlanmıştır. "
+        "Kamu kurum ve kuruluşlarının Mühendis kadroları için 4531 ve 6551 ile 7304 nitelik "
+        "kodları aranmaktadır. Ayrıca herhangi bir lisans programından mezun adayların "
+        "başvurabileceği 4001 nitelik kodlu memur kadroları da kılavuzda yer almaktadır."
     )
     codes = extract_osym_codes(text)
     code_nums = [c.code for c in codes]
@@ -196,7 +201,9 @@ def test_osym_nitelik_kodlari_resolution_and_prefilter() -> None:
     )
     pre = run_prefilter(job, profile)
     assert any("4531" in c for c in pre.osym_codes)
-    assert pre.score >= 70
+    assert pre.passed is True
+    assert pre.checks["department_ok"] is True
+    assert any("4531" in p for p in pre.matched_positions)
 
 
 def test_new_scrapers_html_parsers() -> None:

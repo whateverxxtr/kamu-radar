@@ -1,6 +1,6 @@
 # Maintainer: KamuRadar
 pkgname=kamuradar
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Türkiye kamu personel alım ilanları takip ve yerel Ollama uygunluk analiz masaüstü uygulaması"
 arch=('any')

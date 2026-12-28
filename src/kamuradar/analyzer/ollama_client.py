@@ -1,4 +1,4 @@
-"""Local Ollama HTTP client for structured eligibility analysis and interactive job Q&A chat."""
+"""Local Ollama HTTP client for strict binary eligibility verification and interactive job Q&A."""
 
 from __future__ import annotations
 
@@ -26,44 +26,68 @@ RECOMMENDED_MODELS = (
 RESPONSE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "verdict": {
-            "type": "string",
-            "enum": ["uygun", "kismen_uygun", "uygun_degil", "belirsiz"],
+        "eligible": {"type": "boolean"},
+        "checks": {
+            "type": "object",
+            "properties": {
+                "education_ok": {"type": "boolean"},
+                "department_ok": {"type": "boolean"},
+                "kpss_ok": {"type": "boolean"},
+                "age_ok": {"type": "boolean"},
+                "yds_ales_ok": {"type": "boolean"},
+                "special_conditions_ok": {"type": "boolean"},
+                "city_ok": {"type": "boolean"},
+            },
+            "required": [
+                "education_ok",
+                "department_ok",
+                "kpss_ok",
+                "age_ok",
+                "yds_ales_ok",
+                "special_conditions_ok",
+                "city_ok",
+            ],
         },
-        "score": {"type": "integer", "minimum": 0, "maximum": 100},
         "matched_positions": {"type": "array", "items": {"type": "string"}},
+        "evidence_quote": {"type": "string"},
         "summary": {"type": "string"},
         "reasons_for": {"type": "array", "items": {"type": "string"}},
-        "reasons_against": {"type": "array", "items": {"type": "string"}},
+        "blocking_reasons": {"type": "array", "items": {"type": "string"}},
         "required_documents": {"type": "array", "items": {"type": "string"}},
         "extracted_deadline": {"type": "string"},
         "extracted_kpss": {"type": "string"},
     },
     "required": [
-        "verdict",
-        "score",
+        "eligible",
+        "checks",
         "matched_positions",
+        "evidence_quote",
         "summary",
         "reasons_for",
-        "reasons_against",
+        "blocking_reasons",
         "required_documents",
         "extracted_deadline",
         "extracted_kpss",
     ],
 }
 
-SYSTEM_PROMPT = """Sen Türkiye'deki kamu personeli alım ilanlarını (memur, 4/B sözleşmeli, sürekli/geçici işçi, akademik personel) analiz eden uzman bir kariyer danışmanısın.
+SYSTEM_PROMPT = """Sen Türkiye kamu personeli alım ilanlarında (657 memur, 4/B sözleşmeli, kamu işçisi, akademik) ÇOK SIKI ve SIFIR TAVİZLİ başvuru uygunluk denetçisisin.
 
-Görevin: Verilen ADAY PROFİLİ ile KAMU İLANI METNİNİ titizlikle karşılaştırıp adayın ilandaki pozisyonlardan EN AZ BİRİNE başvurup başvuramayacağını belirlemek ve YALNIZCA geçerli JSON döndürmektir.
+KESİN KURAL: "Kısmen uygun" veya "%70 uygun" diye bir şey YOKTUR! Bir aday ilandaki en az bir pozisyona YA GERÇEKTEN BAŞVURABİLİR (eligible=true) YA DA BAŞVURAMAZ (eligible=false).
 
-Değerlendirme kuralları:
-1. Tek bir ilanda birden fazla pozisyon/kadro olabilir. Aday en az bir pozisyonun mezuniyet bölümü, ÖSYM nitelik kodu, KPSS puan türü/taban puanı, yaş, cinsiyet, askerlik, YDS ve özel şartlarını karşılıyorsa verdict="uygun" ver ve o pozisyon adlarını matched_positions listesine yaz.
-2. İlan metni sadece başlık/kısa özet içeriyorsa ve detaylı şartlar metinde yoksa kesin ret verme; adayın alanıyla alakalı görünüyorsa verdict="kismen_uygun" veya "belirsiz" ver ve eksik detayları reasons_against içine not et.
-3. Bölüm, eğitim düzeyi, KPSS puanı veya yaş şartı açıkça tutmuyorsa verdict="uygun_degil" ver ve nedenini net yaz.
-4. Sadece 1-2 belge/sertifika/YDS/şehir belirsizliği varsa verdict="kismen_uygun" ver.
-5. required_documents alanına başvuru için istenen belgeleri (ör. Diploma, KPSS Sonuç Belgesi, SGK Hizmet Dökümü, YDS Belgesi, Sağlık Raporu vb.) kısa maddeler halinde listele.
-6. score değeri 0-100 arası tam sayı olmalı (uygun: 75-100, kismen_uygun: 45-74, belirsiz: 30-55, uygun_degil: 0-39).
-7. Tüm açıklamalar kısa, net ve Türkçe olsun. JSON dışında hiçbir metin yazma."""
+Şu 7 şartı TEK TEK denetle (bir pozisyon için HEPSİ BİRDEN true değilse eligible=false YAP):
+1. education_ok: Adayın eğitim düzeyi (Lise / Ön Lisans / Lisans / YL / Doktora) ilandaki o pozisyonun eğitim şartıyla BİREBİR uyumlu mu? (Türkiye KPSS kuralı: Lisans mezunu yalnızca Ön Lisans/KPSSP93 veya Lise/KPSSP94 isteyen kadroya BAŞVURAMAZ -> false!)
+2. department_ok: Adayın mezuniyet bölümü ilandaki o pozisyonda AÇIKÇA yazılı mı, YOKSA ilanda o pozisyon için açıkça "herhangi bir lisans/ön lisans/ortaöğretim programından mezun" (4001/3001/2001) yazıyor mu? Bölüm eşleşmiyorsa KESİNLİKLE false yap! (Sadece "Ankara, KPSS, yaş uyuyor" diye ASLA true verme!)
+3. kpss_ok: İlanın istediği KPSS puan türü (ör. KPSSP3/KPSSP93/KPSSP94) ve taban puanı adayın profilinde sağlanıyor mu? İlan KPSS istemiyorsa true.
+4. age_ok: Yaş sınırı (ör. 35 yaş altı) sağlanıyor mu? Yaş şartı yoksa true.
+5. yds_ales_ok: İlan zorunlu YDS/YÖKDİL veya ALES taban puanı istiyorsa adayda bu puan var mı ve yetiyor mu? Zorunlu YDS/ALES isteniyor ama adayın profilinde yoksa -> FALSE yap! İstenmiyorsa true.
+6. special_conditions_ok: Cinsiyet, askerlik, zorunlu deneyim yılı (ör. "en az 3 yıl bilişim tecrübesi"), özel ehliyet (C/D/SRC), özel güvenlik kartı, engelli/eski hükümlü kotası gibi zorunlu özel şartların HEPSİ sağlanıyor mu? Tek biri bile eksikse -> FALSE!
+7. city_ok: Aday tercih edilen şehir belirttiyse ilandaki görev yerlerinden biri o şehirlerden mi? Aday "Tüm Türkiye" seçtiyse true.
+
+Çıktı kuralları:
+- YALNIZCA yukarıdaki 7 şartın TAMAMI (hepsi true) aynı pozisyon için sağlanıyorsa eligible=true ver, o pozisyonun adını matched_positions listesine yaz ve ilandan bu uygunluğu kanıtlayan kısa bir cümleyi evidence_quote alanına birebir kopyala.
+- Şartlardan TEK BİRİ BİLE false ise eligible=false ver, matched_positions=[] yap ve engelleyen kesin sebebi blocking_reasons listesine net Türkçe cümleyle yaz.
+- YALNIZCA geçerli JSON döndür, başka hiçbir metin yazma."""
 
 CHAT_SYSTEM_PROMPT = """Sen Türkiye kamu ilanları konusunda uzman bir kariyer asistanısın.
 Sana verilen İLAN METNİ ve ADAY PROFİLİ çerçevesinde kullanıcının ilanla ilgili sorularını (mülakat, maaş/katsayı, istenen belgeler, başvuru şekli, özel şartlar vb.) kısa, net ve tamamen ilan metnine sadık kalarak Türkçe yanıtla.
@@ -74,23 +98,24 @@ def format_profile_for_prompt(profile: UserProfile) -> str:
     kpss_str = (
         ", ".join(f"{k}: {v}" for k, v in profile.kpss_scores.items() if v)
         if profile.kpss_scores
-        else "Belirtilmedi"
+        else "Yok / Belirtilmedi"
     )
     cats = ", ".join(_CAT_LABEL.get(c, c) for c in profile.target_categories) or "Hepsi"
     lines = [
         f"- Eğitim Düzeyi: {_EDU_LABEL.get(profile.education_level, profile.education_level)}",
         f"- Mezun Olunan Bölüm(ler): {', '.join(profile.departments) or 'Belirtilmedi'}",
         f"- KPSS Puanları: {kpss_str}",
-        f"- ALES Puanı: {profile.ales_score if profile.ales_score is not None else 'Belirtilmedi'}",
-        f"- YDS / YÖKDİL Puanı: {profile.yds_score if profile.yds_score is not None else 'Belirtilmedi'}",
+        f"- ALES Puanı: {profile.ales_score if profile.ales_score is not None else 'Yok'}",
+        f"- YDS / YÖKDİL Puanı: {profile.yds_score if profile.yds_score is not None else 'Yok'}",
         f"- Yaş: {profile.age if profile.age is not None else 'Belirtilmedi'}",
         f"- Cinsiyet: {profile.gender}",
         f"- Askerlik Durumu: {profile.military_status}",
         f"- Tercih Edilen Şehirler: {', '.join(profile.preferred_cities) or 'Tüm Türkiye'}",
         f"- Takip Edilen Kadro Türleri: {cats}",
-        f"- Ehliyet / Sertifikalar: {', '.join(profile.certificates_and_licenses) or 'Yok / Belirtilmedi'}",
-        f"- İş Deneyimi: {profile.experience_years} yıl",
-        f"- İlgi / Aranan Kelimeler: {', '.join(profile.include_keywords) or 'Yok'}",
+        f"- Ehliyet / Sertifikalar: {', '.join(profile.certificates_and_licenses) or 'Yok'}",
+        f"- Mesleki Deneyim: {profile.experience_years} yıl",
+        f"- Engelli Kadrosuna Başvuru Hakkı: {'Evet' if profile.eligible_for_disabled_quota else 'Hayır'}",
+        f"- Eski Hükümlü / TMY Kadrosuna Başvuru Hakkı: {'Evet' if profile.eligible_for_exconvict_quota else 'Hayır'}",
         f"- Hariç Tutulan Kelimeler: {', '.join(profile.exclude_keywords) or 'Yok'}",
         f"- Ek Notlar: {profile.extra_notes.strip() or 'Yok'}",
     ]
@@ -114,7 +139,7 @@ def build_user_prompt(job: JobPosting, profile: UserProfile, focused_text: str) 
         f"- Link: {job.url}{codes_section}\n\n"
         "### İLAN METNİ\n"
         f"{focused_text}\n\n"
-        "Lütfen yukarıdaki kurallara göre JSON formatında uygunluk analizini döndür."
+        "7 şartı tek tek denetle. Adayın GERÇEKTEN başvurabileceği en az bir pozisyon varsa eligible=true, tek bir şart bile tutmuyorsa eligible=false döndür."
     )
 
 
@@ -163,7 +188,7 @@ class OllamaClient:
             "stream": False,
             "format": RESPONSE_JSON_SCHEMA,
             "options": {
-                "temperature": 0.1,
+                "temperature": 0.0,
                 "num_ctx": 8192,
             },
         }
@@ -189,7 +214,6 @@ class OllamaClient:
         question: str,
         history: list[dict[str, str]] | None = None,
     ) -> str:
-        """Interactive Q&A about a specific public job posting using local Ollama."""
         context_block = (
             "### ADAY PROFİLİ\n"
             f"{format_profile_for_prompt(profile)}\n\n"
@@ -229,8 +253,19 @@ class OllamaClient:
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
+_CHECK_KEYS = (
+    "education_ok",
+    "department_ok",
+    "kpss_ok",
+    "age_ok",
+    "yds_ales_ok",
+    "special_conditions_ok",
+    "city_ok",
+)
+
 
 def parse_llm_json(raw_text: str) -> dict[str, Any]:
+    """Parse strict binary eligibility JSON returned by Ollama."""
     cleaned = _THINK_TAG_RE.sub("", raw_text or "").strip()
     fence = _CODE_FENCE_RE.search(cleaned)
     if fence:
@@ -249,16 +284,6 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ValueError("Ollama JSON nesnesi döndürmedi.")
 
-    verdict = str(obj.get("verdict") or "belirsiz").strip().lower()
-    if verdict not in {"uygun", "kismen_uygun", "uygun_degil", "belirsiz"}:
-        verdict = "belirsiz"
-
-    try:
-        score = int(round(float(obj.get("score", 50))))
-    except Exception:
-        score = 50
-    score = max(0, min(100, score))
-
     def _str_list(val: Any) -> list[str]:
         if isinstance(val, list):
             return [str(x).strip() for x in val if str(x).strip()]
@@ -266,13 +291,29 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
             return [val.strip()]
         return []
 
+    raw_checks = obj.get("checks") if isinstance(obj.get("checks"), dict) else {}
+    checks: dict[str, bool] = {}
+    for key in _CHECK_KEYS:
+        if key in raw_checks:
+            checks[key] = bool(raw_checks[key])
+
+    # Support both new strict schema (`eligible`) and any older model output (`verdict`)
+    if "eligible" in obj:
+        eligible = bool(obj["eligible"])
+    else:
+        eligible = str(obj.get("verdict") or "").strip().lower() == "uygun"
+
+    blocking = _str_list(obj.get("blocking_reasons") or obj.get("reasons_against"))
+    matched_positions = _str_list(obj.get("matched_positions"))
+
     return {
-        "verdict": verdict,
-        "score": score,
-        "matched_positions": _str_list(obj.get("matched_positions")),
+        "eligible": eligible,
+        "checks": checks,
+        "matched_positions": matched_positions,
+        "evidence_quote": str(obj.get("evidence_quote") or "").strip()[:500],
         "summary": str(obj.get("summary") or "").strip(),
         "reasons_for": _str_list(obj.get("reasons_for")),
-        "reasons_against": _str_list(obj.get("reasons_against")),
+        "blocking_reasons": blocking,
         "required_documents": _str_list(obj.get("required_documents")),
         "extracted_deadline": str(obj.get("extracted_deadline") or "").strip(),
         "extracted_kpss": str(obj.get("extracted_kpss") or "").strip(),

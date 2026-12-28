@@ -60,7 +60,9 @@ def render_jobs_ics(items: list[JobWithAnalysis]) -> str:
             f"Link: {job.url}",
         ]
         if ana:
-            desc_parts.append(f"Uygunluk: {VERDICT_LABELS.get(ana.verdict, ana.verdict)} (%{ana.score})")
+            desc_parts.append(f"Karar: {VERDICT_LABELS.get(ana.verdict, ana.verdict)}")
+            if ana.matched_positions:
+                desc_parts.append(f"Pozisyon: {', '.join(ana.matched_positions[:3])}")
             if ana.summary:
                 desc_parts.append(f"Özet: {ana.summary}")
         if job.user_notes:
@@ -108,8 +110,8 @@ def render_jobs_csv(items: list[JobWithAnalysis]) -> str:
     writer.writerow(
         [
             "ID",
-            "Uygunluk",
-            "Skor",
+            "Karar",
+            "Eşleşen Pozisyonlar",
             "Kurum",
             "İlan Başlığı",
             "Kadro Türü",
@@ -119,7 +121,7 @@ def render_jobs_csv(items: list[JobWithAnalysis]) -> str:
             "Başvuru Aşaması",
             "KPSS",
             "ÖSYM Kodları",
-            "AI Özeti",
+            "Karar Özeti",
             "Kişisel Notlar",
             "Kaynak",
             "Link",
@@ -131,8 +133,8 @@ def render_jobs_csv(items: list[JobWithAnalysis]) -> str:
         writer.writerow(
             [
                 j.id or "",
-                VERDICT_LABELS.get(a.verdict, a.verdict) if a else "Analiz Bekliyor",
-                a.score if a else "",
+                VERDICT_LABELS.get(a.verdict, a.verdict) if a else "Bekliyor",
+                " | ".join(a.matched_positions[:4]) if a else "",
                 j.institution,
                 j.title,
                 _CAT_MAP.get(j.category, j.category),

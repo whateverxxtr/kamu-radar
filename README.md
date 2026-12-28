@@ -2,8 +2,13 @@
 
 **KamuRadar**, Türkiye'deki resmi kamu personel alım portallarını (memur, 4/B sözleşmeli, sürekli/geçici işçi, akademik personel) periyodik olarak tarayan, yerel **Ollama** yapay zeka modeli ile senin profiline uygunluğunu inceleyen ve uygun ilan çıktığında **Linux masaüstü bildirimi** gönderen açık kaynaklı bir Qt6 (`PySide6`) masaüstü uygulamasıdır.
 
-## Özellikler (v0.2.0)
+## Özellikler (v0.3.0)
 
+- **Kesin İkili Uygunluk (Yüzdelik Skor / "Kısmen Uygun" Yok):**
+  - Saçma `%70 uygun` veya `Kısmen Uygun` tahminleri tamamen kaldırıldı. Her ilan için kesin karar verilir: **✓ Başvurabilirsin**, **✕ Uygun Değil** veya detay metni siteden çekilemediyse **? Metin Eksik**.
+  - **7 Zorunlu Şart Kapısı (Hepsi Sağlanmazsa Otomatik Ret):** Eğitim Düzeyi (`KPSSP94` lise / `KPSSP93` önlisans / `KPSSP3` lisans kesin ayrımı), Mezuniyet Bölümü / ÖSYM Nitelik Kodu (`4001`/`3001`/`2001` genel mezuniyet hariç bölüm metinde yoksa anında ret), KPSS Türü ve Taban Puanı, Yaş Sınırı, YDS/ALES, Özel Şartlar (Engelli/EKPSS ve Eski Hükümlü/TMY kotası varsayılan kapalı) ve Şehir Tercihi.
+  - **Python Tarafında Sert Doğrulama + İlandan Kanıt:** Yerel Ollama `temperature=0.0` ile pozisyon bazlı 7 boolean şartı ve ilandan birebir kanıt alıntısını döndürür; tek bir şart bile `false` ise veya eşleşen pozisyon boşsa Python katmanı kararı zorla `Uygun Değil` yapar.
+  - **Sadece Başvurabileceklerim Filtresi & Bildirimi:** Tek tıkla yalnızca gerçekten başvurabileceğin ilanları süz; masaüstü ve `ntfy` bildirimleri yalnızca **✓ Başvurabilirsin** kararı çıkan aktif ilanlar için gider.
 - **Yalnızca Aktif / Başlamamış İlanlar:** Başvuru tarihi geçmiş ilanlar varsayılan olarak otomatik gizlenir ve bildirim atmaz; yalnızca başvurusu devam eden veya henüz başlamamış ilanlar listelenir (kalan gün sayısı ile).
 - **7 Resmi Kamu Kaynağı (Hepsi Dahil):**
   - **Kariyer Kapısı (`kariyerkapisi.gov.tr`)** — resmi RSS akışı + detay ve alt pozisyon API'si
@@ -16,7 +21,6 @@
   - Taranmış (görsel) PDF ilanlarında `pypdf` boş döndüğünde otomatik `tesseract -l tur` + `pdftoppm` devreye girer.
   - `4001`, `4531`, `3249`, `6225`, `6551`, `7304` gibi ÖSYM KPSS nitelik kodlarını otomatik tespit edip profille eşleştirir ve Ollama bağlamına ekler.
 - **Ollama Yapay Zeka, İlanla Sohbet & Evrak Takibi:**
-  - Pozisyon bazlı yapısal JSON değerlendirme (`Uygun`, `Kısmen Uygun`, `Uygun Değil`, `İncelenmeli`, 0–100 skor)
   - **"İlana Sor (AI)"** sekmesi: seçili ilan veya 20 sayfalık PDF hakkında yerel Ollama'ya doğrudan soru sor (*"Mülakat var mı?"*, *"Hangi belgeler lazım?"*, *"Maaş katsayısı ne?"*)
   - **Evrak & Takip** sekmesi: otomatik çıkarılan evrak kontrol listesi (tiklenebilir), başvuru aşaması (*Hazırlık → Başvuruldu → Evrak Teslim → Mülakat → Asil/Yedek*) ve kişisel notlar
   - **Son 3 Gün & 1 Gün Hatırlatıcısı:** Favori ve uygun ilanların son başvuru tarihine 3 gün ve 1 gün kala öncelikli COSMIC bildirimi
@@ -28,15 +32,14 @@
 
 ---
 
-## CachyOS COSMIC Kurulumu
+## CachyOS COSMIC Kurulumu (Eski Sürümü Otomatik Temizler)
 
 ### 1. İndir ve Kur
 
 ```bash
-git clone https://github.com/whateverxxtr/kamu-radar.git
-cd kamu-radar
-./install_cachyos.sh
+rm -rf ~/kamu-radar && git clone https://github.com/whateverxxtr/kamu-radar.git ~/kamu-radar && cd ~/kamu-radar && ./install_cachyos.sh
 ```
+*(Eski sürüm otomatik kaldırılır; profilin ve kayıtlı veritabanın korunur. Veritabanını da sıfırlamak istersen `./install_cachyos.sh --purge-data` kullanabilirsin.)*
 
 *(Opsiyonel — taranmış görsel PDF'ler için Türkçe OCR)*:
 ```bash

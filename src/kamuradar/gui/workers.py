@@ -92,7 +92,7 @@ class ReanalyzeAllWorker(QThread):
                 analysis = engine.analyze(job, profile)
                 db.save_analysis(analysis)
                 analyzed += 1
-                if analysis.verdict in ("uygun", "kismen_uygun"):
+                if analysis.verdict == "uygun":
                     eligible += 1
             self.finished_all.emit(analyzed, eligible)
         except Exception as exc:

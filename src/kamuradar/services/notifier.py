@@ -115,12 +115,11 @@ class DesktopNotifier:
         if len(items) <= 3:
             sent = 0
             for item in items:
-                verdict = item.analysis.verdict if item.analysis else "uygun"
-                score = item.analysis.score if item.analysis else 0
-                label = VERDICT_LABELS.get(verdict, verdict)
                 inst = item.job.institution or item.job.source
-                title = f"KamuRadar • {label} (%{score})"
+                title = "KamuRadar • BAŞVURABİLİRSİN"
                 lines = [f"{inst}", f"{item.job.title}"]
+                if item.analysis and item.analysis.matched_positions:
+                    lines.append(f"Pozisyon: {', '.join(item.analysis.matched_positions[:2])}")
                 if item.job.deadline:
                     lines.append(f"Son başvuru: {item.job.deadline}")
                 if self.send(title, "\n".join(lines), urgency="normal", click_url=item.job.url):
@@ -129,13 +128,12 @@ class DesktopNotifier:
 
         top_lines = []
         for item in items[:4]:
-            score = item.analysis.score if item.analysis else 0
             inst = item.job.institution or item.job.title
-            top_lines.append(f"• (%{score}) {inst[:55]} — {item.job.title[:60]}")
+            top_lines.append(f"• {inst[:55]} — {item.job.title[:60]}")
         remaining = len(items) - 4
         if remaining > 0:
             top_lines.append(f"... ve {remaining} ilan daha.")
-        title = f"KamuRadar • {len(items)} Yeni Uygun Kamu İlanı!"
+        title = f"KamuRadar • Başvurabileceğin {len(items)} Yeni Kamu İlanı!"
         return len(items) if self.send(title, "\n".join(top_lines), urgency="normal") else 0
 
     def notify_deadline_reminders(

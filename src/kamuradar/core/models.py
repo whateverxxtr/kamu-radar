@@ -1,4 +1,4 @@
-"""Core domain models for KamuRadar."""
+"""Core domain models for KamuRadar (strict binary eligibility)."""
 
 from __future__ import annotations
 
@@ -24,11 +24,23 @@ EDUCATION_LEVELS = (
 )
 
 VERDICT_LABELS = {
-    "uygun": "Uygun",
-    "kismen_uygun": "Kısmen Uygun",
+    "uygun": "Başvurabilirsin",
     "uygun_degil": "Uygun Değil",
-    "belirsiz": "İncelenmeli",
-    "bekliyor": "Analiz Bekliyor",
+    "kontrol_et": "Metin Eksik",
+    "bekliyor": "Bekliyor",
+    # Legacy v0.1/v0.2 DB values mapped cleanly
+    "kismen_uygun": "Metin Eksik",
+    "belirsiz": "Metin Eksik",
+}
+
+CHECK_LABELS = {
+    "education_ok": "Eğitim Düzeyi",
+    "department_ok": "Bölüm / Nitelik Kodu",
+    "kpss_ok": "KPSS Puanı",
+    "age_ok": "Yaş Şartı",
+    "yds_ales_ok": "YDS / ALES",
+    "special_conditions_ok": "Özel Şartlar (Ehliyet/Deneyim/Kota)",
+    "city_ok": "Şehir Tercihi",
 }
 
 USER_STATUS_LABELS = {
@@ -57,7 +69,7 @@ class UserProfile:
     full_name: str = ""
     education_level: str = "lisans"  # lise, onlisans, lisans, yuksek_lisans, doktora
     departments: list[str] = field(default_factory=list)
-    kpss_scores: dict[str, float] = field(default_factory=dict)  # {"KPSSP3": 80.0, "KPSSP93": 0.0}
+    kpss_scores: dict[str, float] = field(default_factory=dict)  # {"KPSSP3": 80.0}
     ales_score: float | None = None
     yds_score: float | None = None
     birth_year: int | None = None
@@ -69,6 +81,8 @@ class UserProfile:
     )
     certificates_and_licenses: list[str] = field(default_factory=list)
     experience_years: int = 0
+    eligible_for_disabled_quota: bool = False
+    eligible_for_exconvict_quota: bool = False
     include_keywords: list[str] = field(default_factory=list)
     exclude_keywords: list[str] = field(default_factory=list)
     extra_notes: str = ""
@@ -104,7 +118,7 @@ class AppSettings:
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
     ollama_timeout_sec: int = 120
-    ollama_max_chars: int = 12000
+    ollama_max_chars: int = 14000
     use_ollama: bool = True
     scan_interval_minutes: int = 60
     resmi_gazete_days: int = 3
@@ -119,15 +133,16 @@ class AppSettings:
             "ilan_gov",
         ]
     )
-    notify_verdicts: list[str] = field(default_factory=lambda: ["uygun", "kismen_uygun"])
-    min_notify_score: int = 60
+    # Strictly notify ONLY when verdict == "uygun" (Başvurabilirsin)
+    notify_verdicts: list[str] = field(default_factory=lambda: ["uygun"])
+    min_notify_score: int = 100
     desktop_notifications: bool = True
     deadline_reminders: bool = True
     hide_expired: bool = True
+    only_eligible_default: bool = False
     enable_pdf_ocr: bool = True
     minimize_to_tray: bool = True
     max_jobs_per_source: int = 40
-    # Future mobile app / remote notification integration
     ntfy_url: str = ""
     api_host: str = "127.0.0.1"
     api_port: int = 8765
@@ -142,7 +157,10 @@ class AppSettings:
             return cls()
         known = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in known}
-        return cls(**filtered)
+        settings = cls(**filtered)
+        # Upgrade legacy settings that still had kismen_uygun in notify_verdicts
+        settings.notify_verdicts = ["uygun"]
+        return settings
 
 
 @dataclass
@@ -157,7 +175,7 @@ class JobPosting:
     published_at: str = ""
     application_start: str = ""
     deadline: str = ""
-    deadline_iso: str = ""  # Canonical YYYY-MM-DD for exact active/expired & reminder math
+    deadline_iso: str = ""
     summary: str = ""
     raw_text: str = ""
     pdf_urls: list[str] = field(default_factory=list)
@@ -168,7 +186,7 @@ class JobPosting:
     user_status: str = "yeni"
     application_stage: str = "hazirlik"
     user_notes: str = ""
-    checklist: list[dict[str, Any]] = field(default_factory=list)  # [{"text": str, "done": bool}]
+    checklist: list[dict[str, Any]] = field(default_factory=list)
     notified_at: str | None = None
     deadline_reminded_days: list[int] = field(default_factory=list)
 
@@ -176,11 +194,13 @@ class JobPosting:
 @dataclass
 class EligibilityAnalysis:
     job_id: int
-    verdict: str = "bekliyor"  # uygun, kismen_uygun, uygun_degil, belirsiz, bekliyor
-    score: int = 0  # 0-100
+    verdict: str = "bekliyor"  # strictly: uygun, uygun_degil, kontrol_et, bekliyor
+    score: int = 0  # 100 if uygun, 0 otherwise
     prefilter_score: int = 0
     prefilter_notes: list[str] = field(default_factory=list)
     matched_positions: list[str] = field(default_factory=list)
+    evidence_quote: str = ""
+    checks: dict[str, bool] = field(default_factory=dict)
     summary: str = ""
     reasons_for: list[str] = field(default_factory=list)
     reasons_against: list[str] = field(default_factory=list)

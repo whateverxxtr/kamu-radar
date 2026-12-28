@@ -140,7 +140,7 @@ def build_api_server(
                 return
 
             if path == "/api/export/calendar.ics":
-                items = db.list_jobs(verdict="uygun_ve_kismen", active_only=True, limit=200)
+                items = db.list_jobs(verdict="uygun", active_only=True, limit=200)
                 self._send_text(
                     HTTPStatus.OK,
                     render_jobs_ics(items),
