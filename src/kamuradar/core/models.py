@@ -63,6 +63,16 @@ APPLICATION_STAGES = (
 
 APPLICATION_STAGE_LABELS = dict(APPLICATION_STAGES)
 
+FOLLOWUP_ALERT_LABELS = {
+    "ek_sure": "Ek Süre / Süre Uzatımı",
+    "duzeltme": "Düzeltme / Zeyilname",
+    "iptal": "İptal Duyurusu",
+    "mulakat": "Sözlü / Mülakat Duyurusu",
+    "sonuc": "Sonuç / Kazanan Listesi",
+    "evrak": "Evrak Teslim Duyurusu",
+    "guncelleme": "Güncelleme Duyurusu",
+}
+
 
 @dataclass
 class UserProfile:
@@ -131,6 +141,8 @@ class AppSettings:
             "yok_akademik",
             "sbb_kamuilan",
             "ilan_gov",
+            "yerel_yonetimler",
+            "adalet_pgm",
         ]
     )
     # Strictly notify ONLY when verdict == "uygun" (Başvurabilirsin)
@@ -145,6 +157,9 @@ class AppSettings:
     auto_check_updates: bool = True
     max_jobs_per_source: int = 40
     ntfy_url: str = ""
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    discord_webhook_url: str = ""
     api_host: str = "127.0.0.1"
     api_port: int = 8765
     api_token: str = ""
@@ -209,6 +224,10 @@ class EligibilityAnalysis:
     osym_codes: list[str] = field(default_factory=list)
     extracted_deadline: str = ""
     extracted_kpss: str = ""
+    interview_status: str = ""  # "var", "yok", or ""
+    quota_count: str = ""  # e.g. "52 kişi"
+    application_channel: str = ""  # e.g. "Kariyer Kapısı (e-Devlet)"
+    salary_or_contract: str = ""  # e.g. "4/B Sözleşmeli"
     model_used: str = ""
     analyzed_at: str = ""
     raw_response: str = ""
@@ -218,6 +237,21 @@ class EligibilityAnalysis:
 class JobWithAnalysis:
     job: JobPosting
     analysis: EligibilityAnalysis | None = None
+
+
+@dataclass
+class FollowupAlert:
+    id: int | None
+    job_id: int
+    alert_type: str  # ek_sure, duzeltme, iptal, mulakat, sonuc, evrak, guncelleme
+    title: str
+    url: str
+    source: str
+    detected_at: str = ""
+    seen: bool = False
+    notified_at: str | None = None
+    job_title: str = ""
+    job_institution: str = ""
 
 
 @dataclass
@@ -241,3 +275,4 @@ class ScanSummary:
     eligible_count: int = 0
     notified_count: int = 0
     reminded_count: int = 0
+    followup_count: int = 0

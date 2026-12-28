@@ -38,10 +38,12 @@ class SettingsWidget(QWidget):
     ollama_status_changed = Signal(bool, str, str)  # ready, msg, active_model
     update_check_requested = Signal()
     update_apply_requested = Signal()
+    mobile_server_toggle_requested = Signal(bool)  # True=start, False=stop
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._ollama_worker: OllamaCheckWorker | None = None
+        self._mobile_server_running = False
         self._build_ui()
         self.refresh_systemd_status()
 
@@ -88,7 +90,7 @@ class SettingsWidget(QWidget):
 
         hint = QLabel(
             "Türkçe kamu ilanları için önerilen yerel modeller: "
-            "qwen2.5:7b (hızlı/dengeli), qwen2.5:14b (çok yüksek doğruluk), qwen3:8b, gemma2:9b."
+            "qwen3.5:9b, qwen3:8b, qwen2.5:7b (hızlı/dengeli), qwen2.5:14b (çok yüksek doğruluk), gemma2:9b."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #64748b; font-size: 12px;")
@@ -115,7 +117,7 @@ class SettingsWidget(QWidget):
         layout.addWidget(ollama_group)
 
         # --- Group 2: Sources & PDF OCR ---
-        src_group = QGroupBox("Taranacak Kamu İlanı Siteleri, Tarih Filtresi ve Türkçe OCR")
+        src_group = QGroupBox("Taranacak Resmi Kamu İlanı Siteleri (9 Kaynak), Tarih Filtresi ve Türkçe OCR")
         src_layout = QVBoxLayout(src_group)
         src_layout.setSpacing(6)
 
@@ -161,12 +163,12 @@ class SettingsWidget(QWidget):
         layout.addWidget(src_group)
 
         # --- Group 3: Notifications & Schedule ---
-        notif_group = QGroupBox("COSMIC / Linux Bildirimleri, Hatırlatıcılar ve Zamanlayıcı")
+        notif_group = QGroupBox("COSMIC / Linux, Telegram, Discord, ntfy Bildirimleri ve Zamanlayıcı")
         notif_form = QFormLayout(notif_group)
         notif_form.setSpacing(8)
 
         self.desktop_notif_cb = QCheckBox(
-            "Yalnızca kesin 'Başvurabilirsin' ilanları bulunduğunda PC bildirimi gönder"
+            "Yalnızca kesin 'Başvurabilirsin' ilanları veya takip duyuruları bulunduğunda bildirim gönder"
         )
         self.deadline_rem_cb = QCheckBox(
             "Favori ve başvurabileceğin ilanların son tarihine 3 gün ve 1 gün kala hatırlatma bildirimi gönder"
@@ -176,12 +178,32 @@ class SettingsWidget(QWidget):
         notif_form.addRow("", self.deadline_rem_cb)
         notif_form.addRow("", self.tray_cb)
 
+        self.ntfy_url_edit = QLineEdit()
+        self.ntfy_url_edit.setPlaceholderText("İsteğe bağlı: https://ntfy.sh/benim-gizli-kamuradar-kanalim")
+        notif_form.addRow("ntfy Push Adresi:", self.ntfy_url_edit)
+
+        tg_row = QHBoxLayout()
+        self.telegram_token_edit = QLineEdit()
+        self.telegram_token_edit.setPlaceholderText("Bot Token (@BotFather'dan, ör: 123456:ABC...)")
+        self.telegram_token_edit.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self.telegram_chat_edit = QLineEdit()
+        self.telegram_chat_edit.setPlaceholderText("Chat ID (ör: 987654321)")
+        self.telegram_chat_edit.setMaximumWidth(180)
+        tg_row.addWidget(self.telegram_token_edit, 1)
+        tg_row.addWidget(QLabel("Chat ID:"))
+        tg_row.addWidget(self.telegram_chat_edit)
+        notif_form.addRow("Telegram Bot:", tg_row)
+
+        self.discord_webhook_edit = QLineEdit()
+        self.discord_webhook_edit.setPlaceholderText("İsteğe bağlı: https://discord.com/api/webhooks/...")
+        notif_form.addRow("Discord Webhook:", self.discord_webhook_edit)
+
         interval_row = QHBoxLayout()
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(15, 1440)
         self.interval_spin.setSingleStep(15)
         self.interval_spin.setSuffix(" dakikada bir")
-        self.test_notif_btn = QPushButton("Test Bildirimi Gönder")
+        self.test_notif_btn = QPushButton("Tüm Kanallara Test Bildirimi Gönder")
         self.test_notif_btn.clicked.connect(self._send_test_notification)
         interval_row.addWidget(self.interval_spin)
         interval_row.addSpacing(12)
@@ -192,6 +214,7 @@ class SettingsWidget(QWidget):
         sd_row = QHBoxLayout()
         self.systemd_status_lbl = QLabel("Kontrol ediliyor...")
         self.systemd_status_lbl.setStyleSheet("color: #94a3b8;")
+        self.systemd_status_lbl.setWordWrap(True)
         self.install_timer_btn = QPushButton("systemd Zamanlayıcıyı Kur / Güncelle")
         self.install_timer_btn.clicked.connect(self._install_systemd)
         self.remove_timer_btn = QPushButton("Kaldır")
@@ -203,34 +226,44 @@ class SettingsWidget(QWidget):
 
         layout.addWidget(notif_group)
 
-        # --- Group 4: Mobile App REST API & ntfy Push ---
-        api_group = QGroupBox("Mobil Uygulama Hazırlığı (Yerel REST API & ntfy Push)")
+        # --- Group 4: Mobile Web (PWA) & REST API ---
+        api_group = QGroupBox("Mobil Web Arayüzü (PWA) ve Yerel REST API Sunucusu")
         api_form = QFormLayout(api_group)
         api_form.setSpacing(8)
 
-        self.ntfy_url_edit = QLineEdit()
-        self.ntfy_url_edit.setPlaceholderText("İsteğe bağlı: https://ntfy.sh/benim-gizli-kamuradar-kanalim")
-        api_form.addRow("ntfy Push Adresi:", self.ntfy_url_edit)
-
         api_row = QHBoxLayout()
-        self.api_host_edit = QLineEdit("127.0.0.1")
-        self.api_host_edit.setMaximumWidth(160)
+        self.api_host_edit = QLineEdit("0.0.0.0")
+        self.api_host_edit.setMaximumWidth(140)
+        self.api_host_edit.setToolTip("Telefonun bağlanabilmesi için 0.0.0.0, sadece bu PC için 127.0.0.1 yazın")
         self.api_port_spin = QSpinBox()
         self.api_port_spin.setRange(1024, 65535)
         self.api_port_spin.setValue(8765)
         self.api_token_edit = QLineEdit()
-        self.api_token_edit.setPlaceholderText("İsteğe bağlı Bearer token (Tailscale/LAN için önerilir)")
+        self.api_token_edit.setPlaceholderText("İsteğe bağlı Bearer token (Tailscale/LAN şifresi)")
         api_row.addWidget(QLabel("Host:"))
         api_row.addWidget(self.api_host_edit)
         api_row.addWidget(QLabel("Port:"))
         api_row.addWidget(self.api_port_spin)
         api_row.addWidget(QLabel("Token:"))
         api_row.addWidget(self.api_token_edit, 1)
-        api_form.addRow("Yerel API:", api_row)
+        api_form.addRow("Sunucu Ayarları:", api_row)
+
+        srv_row = QHBoxLayout()
+        self.mobile_server_btn = QPushButton("Mobil Web Sunucusunu Başlat")
+        self.mobile_server_btn.setObjectName("successBtn")
+        self.mobile_server_btn.clicked.connect(self._on_toggle_mobile_server)
+        self.mobile_server_status_lbl = QLabel("Durduruldu — Telefondan erişmek için başlatın.")
+        self.mobile_server_status_lbl.setOpenExternalLinks(True)
+        self.mobile_server_status_lbl.setWordWrap(True)
+        self.mobile_server_status_lbl.setStyleSheet("color: #94a3b8;")
+        srv_row.addWidget(self.mobile_server_btn)
+        srv_row.addWidget(self.mobile_server_status_lbl, 1)
+        api_form.addRow("Canlı Mobil PWA:", srv_row)
 
         api_hint = QLabel(
-            "Mobil uygulamaya veri sağlamak için terminalde `kamuradar serve --host 0.0.0.0` çalıştırabilirsin. "
-            "Uç noktalar: GET /api/jobs, GET /api/jobs/<id>, PATCH /api/jobs/<id>, POST /api/jobs/<id>/ask, GET /api/export/calendar.ics"
+            "Sunucu başlatıldığında aynı Wi-Fi veya Tailscale ağındaki telefondan verilen adresi açıp "
+            "'Ana Ekrana Ekle' diyerek KamuRadar'ı mobil uygulama gibi kullanabilirsin. "
+            "REST uç noktaları: /api/jobs, /api/followups, /api/jobs/<id>/ask, /api/export/calendar.ics"
         )
         api_hint.setWordWrap(True)
         api_hint.setStyleSheet("color: #64748b; font-size: 12px;")
@@ -288,6 +321,31 @@ class SettingsWidget(QWidget):
         btn_row.addWidget(self.save_btn)
         outer.addLayout(btn_row)
 
+    def _on_toggle_mobile_server(self) -> None:
+        self.mobile_server_toggle_requested.emit(not self._mobile_server_running)
+
+    def set_mobile_server_state(self, running: bool, url: str = "", error: str = "") -> None:
+        self._mobile_server_running = running
+        if error:
+            self.mobile_server_btn.setText("Mobil Web Sunucusunu Başlat")
+            self.mobile_server_btn.setObjectName("successBtn")
+            self.mobile_server_status_lbl.setText(f"Başlatılamadı: {error}")
+            self.mobile_server_status_lbl.setStyleSheet("color: #ef4444; font-weight: 600;")
+        elif running:
+            self.mobile_server_btn.setText("Mobil Sunucuyu Durdur")
+            self.mobile_server_btn.setObjectName("dangerBtn")
+            self.mobile_server_status_lbl.setText(
+                f'Aktif! Telefondan aç: <a href="{url}" style="color:#38bdf8;font-weight:700;">{url}</a>'
+            )
+            self.mobile_server_status_lbl.setStyleSheet("color: #34d399; font-weight: 600;")
+        else:
+            self.mobile_server_btn.setText("Mobil Web Sunucusunu Başlat")
+            self.mobile_server_btn.setObjectName("successBtn")
+            self.mobile_server_status_lbl.setText("Durduruldu — Telefondan erişmek için başlatın.")
+            self.mobile_server_status_lbl.setStyleSheet("color: #94a3b8;")
+        self.mobile_server_btn.style().unpolish(self.mobile_server_btn)
+        self.mobile_server_btn.style().polish(self.mobile_server_btn)
+
     def set_update_status(
         self,
         text: str,
@@ -322,7 +380,10 @@ class SettingsWidget(QWidget):
         self.interval_spin.setValue(settings.scan_interval_minutes)
 
         self.ntfy_url_edit.setText(settings.ntfy_url)
-        self.api_host_edit.setText(settings.api_host or "127.0.0.1")
+        self.telegram_token_edit.setText(settings.telegram_bot_token)
+        self.telegram_chat_edit.setText(settings.telegram_chat_id)
+        self.discord_webhook_edit.setText(settings.discord_webhook_url)
+        self.api_host_edit.setText(settings.api_host or "0.0.0.0")
         self.api_port_spin.setValue(int(settings.api_port or 8765))
         self.api_token_edit.setText(settings.api_token)
 
@@ -348,7 +409,10 @@ class SettingsWidget(QWidget):
             auto_check_updates=self.auto_update_cb.isChecked(),
             max_jobs_per_source=self.max_per_src_spin.value(),
             ntfy_url=self.ntfy_url_edit.text().strip(),
-            api_host=self.api_host_edit.text().strip() or "127.0.0.1",
+            telegram_bot_token=self.telegram_token_edit.text().strip(),
+            telegram_chat_id=self.telegram_chat_edit.text().strip(),
+            discord_webhook_url=self.discord_webhook_edit.text().strip(),
+            api_host=self.api_host_edit.text().strip() or "0.0.0.0",
             api_port=self.api_port_spin.value(),
             api_token=self.api_token_edit.text().strip(),
         )
@@ -379,14 +443,26 @@ class SettingsWidget(QWidget):
         self.ollama_status_changed.emit(bool(ok and models), msg, active_model)
 
     def _send_test_notification(self) -> None:
-        ok = DesktopNotifier(ntfy_url=self.ntfy_url_edit.text().strip()).send(
-            "KamuRadar • Test Bildirimi",
-            "COSMIC / Linux masaüstü bildirimleri aktif! Uygun bir kamu ilanı bulunduğunda bu şekilde haber alacaksın.",
+        notifier = DesktopNotifier(
+            ntfy_url=self.ntfy_url_edit.text().strip(),
+            telegram_bot_token=self.telegram_token_edit.text().strip(),
+            telegram_chat_id=self.telegram_chat_edit.text().strip(),
+            discord_webhook_url=self.discord_webhook_edit.text().strip(),
         )
-        if ok:
-            self.systemd_status_lbl.setText("Test bildirimi gönderildi.")
-        else:
-            self.systemd_status_lbl.setText("notify-send bulunamadı (`sudo pacman -S libnotify`).")
+        report = notifier.send_with_report(
+            "KamuRadar • Test Bildirimi",
+            "Bildirim kanallarınız aktif! Başvurabileceğiniz yeni bir kamu ilanı veya takip duyurusu yakalandığında anında haber alacaksınız.",
+        )
+        if not report:
+            self.systemd_status_lbl.setText("Hiçbir bildirim kanalı bulunamadı (`sudo pacman -S libnotify`).")
+            self.systemd_status_lbl.setStyleSheet("color: #ef4444; font-weight: 600;")
+            return
+        parts = [f"{ch}: {'OK' if ok else 'HATA'}" for ch, ok in report.items()]
+        all_ok = all(report.values())
+        self.systemd_status_lbl.setText("Test sonucu → " + " | ".join(parts))
+        self.systemd_status_lbl.setStyleSheet(
+            "color: #22c55e; font-weight: 600;" if all_ok else "color: #f59e0b; font-weight: 600;"
+        )
 
     def refresh_systemd_status(self) -> None:
         active, msg = get_timer_status()

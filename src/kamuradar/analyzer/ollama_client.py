@@ -94,6 +94,10 @@ RESPONSE_JSON_SCHEMA: dict[str, Any] = {
         "required_documents": {"type": "array", "items": {"type": "string"}},
         "extracted_deadline": {"type": "string"},
         "extracted_kpss": {"type": "string"},
+        "interview_status": {"type": "string", "enum": ["var", "yok", ""]},
+        "quota_count": {"type": "string"},
+        "application_channel": {"type": "string"},
+        "salary_or_contract": {"type": "string"},
     },
     "required": [
         "eligible",
@@ -106,6 +110,10 @@ RESPONSE_JSON_SCHEMA: dict[str, Any] = {
         "required_documents",
         "extracted_deadline",
         "extracted_kpss",
+        "interview_status",
+        "quota_count",
+        "application_channel",
+        "salary_or_contract",
     ],
 }
 
@@ -121,6 +129,12 @@ KESİN KURAL: "Kısmen uygun" veya "%70 uygun" diye bir şey YOKTUR! Bir aday il
 5. yds_ales_ok: İlan zorunlu YDS/YÖKDİL veya ALES taban puanı istiyorsa adayda bu puan var mı ve yetiyor mu? Zorunlu YDS/ALES isteniyor ama adayın profilinde yoksa -> FALSE yap! İstenmiyorsa true.
 6. special_conditions_ok: Cinsiyet, askerlik, zorunlu deneyim yılı (ör. "en az 3 yıl bilişim tecrübesi"), özel ehliyet (C/D/SRC), özel güvenlik kartı, engelli/eski hükümlü kotası gibi zorunlu özel şartların HEPSİ sağlanıyor mu? Tek biri bile eksikse -> FALSE!
 7. city_ok: Aday tercih edilen şehir belirttiyse ilandaki görev yerlerinden biri o şehirlerden mi? Aday "Tüm Türkiye" seçtiyse true.
+
+Ayrıca ilandan şu 4 kısa özet bilgisini çıkar (metinde yoksa boş "" bırak):
+- interview_status: Sözlü sınav / mülakat varsa "var", açıkça mülakatsız / sadece KPSS sıralaması ise "yok", belirsizse "".
+- quota_count: Toplam alım kontenjanı (ör. "52 kişi" veya "15 kadro").
+- application_channel: Başvuru yeri (ör. "Kariyer Kapısı (e-Devlet)", "İŞKUR", "ÖSYM (AİS)", "Şahsen / Posta").
+- salary_or_contract: Kadro/statü tipi (ör. "4/B Sözleşmeli", "657 Kadrolu Memur", "4/D Sürekli İşçi", "375 KHK Bilişim").
 
 Çıktı kuralları:
 - YALNIZCA yukarıdaki 7 şartın TAMAMI (hepsi true) aynı pozisyon için sağlanıyorsa eligible=true ver, o pozisyonun adını matched_positions listesine yaz ve ilandan bu uygunluğu kanıtlayan kısa bir cümleyi evidence_quote alanına birebir kopyala.
@@ -364,6 +378,14 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
     blocking = _str_list(obj.get("blocking_reasons") or obj.get("reasons_against"))
     matched_positions = _str_list(obj.get("matched_positions"))
 
+    raw_interview = str(obj.get("interview_status") or "").strip().lower()
+    if raw_interview in ("var", "evet", "yes", "sozlu", "sözlü", "mulakat", "mülakat"):
+        interview_status = "var"
+    elif raw_interview in ("yok", "hayir", "hayır", "no", "mulakatsiz", "mülakatsız"):
+        interview_status = "yok"
+    else:
+        interview_status = ""
+
     return {
         "eligible": eligible,
         "checks": checks,
@@ -375,4 +397,8 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
         "required_documents": _str_list(obj.get("required_documents")),
         "extracted_deadline": str(obj.get("extracted_deadline") or "").strip(),
         "extracted_kpss": str(obj.get("extracted_kpss") or "").strip(),
+        "interview_status": interview_status,
+        "quota_count": str(obj.get("quota_count") or "").strip()[:80],
+        "application_channel": str(obj.get("application_channel") or "").strip()[:80],
+        "salary_or_contract": str(obj.get("salary_or_contract") or "").strip()[:80],
     }

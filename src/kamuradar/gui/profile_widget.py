@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -25,13 +32,20 @@ from PySide6.QtWidgets import (
 
 from kamuradar.core.models import EDUCATION_LEVELS, JOB_CATEGORIES, UserProfile
 from kamuradar.core.text_utils import parse_csv_items
+from kamuradar.services.profile_pdf_parser import merge_into_profile, parse_profile_from_pdf
 
 
 class ProfileWidget(QWidget):
     profile_saved = Signal(object, bool)  # UserProfile, trigger_reanalyze
+    profile_switched = Signal(str)  # profile_id
+    profile_created = Signal(str)  # profile_name
+    profile_deleted = Signal(str)  # profile_id
+    pdf_imported = Signal(str)  # summary status message
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._loading_profiles = False
+        self.setAcceptDrops(True)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -39,9 +53,54 @@ class ProfileWidget(QWidget):
         outer.setContentsMargins(12, 12, 12, 12)
         outer.setSpacing(10)
 
+        # --- Top Bar: Multi-Profile Switcher + PDF Auto-Fill ---
+        top_bar = QFrame()
+        top_bar.setObjectName("card")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(12, 8, 12, 8)
+        top_layout.setSpacing(8)
+
+        prof_lbl = QLabel("Aktif Profil:")
+        prof_lbl.setStyleSheet("font-weight: 700; color: #e2e8f0;")
+        self.profile_combo = QComboBox()
+        self.profile_combo.setMinimumWidth(190)
+        self.profile_combo.currentIndexChanged.connect(self._on_profile_combo_changed)
+
+        self.new_profile_btn = QPushButton("+ Yeni Profil")
+        self.new_profile_btn.setToolTip("Farklı bir aday veya farklı KPSS/bölüm kombinasyonu için yeni profil ekle")
+        self.new_profile_btn.clicked.connect(self._on_new_profile_clicked)
+
+        self.delete_profile_btn = QPushButton("Sil")
+        self.delete_profile_btn.setObjectName("dangerBtn")
+        self.delete_profile_btn.setToolTip("Seçili profili sil")
+        self.delete_profile_btn.clicked.connect(self._on_delete_profile_clicked)
+
+        self.import_pdf_btn = QPushButton("PDF'den Otomatik Doldur (KPSS / Mezuniyet)")
+        self.import_pdf_btn.setObjectName("primaryBtn")
+        self.import_pdf_btn.setToolTip(
+            "ÖSYM KPSS/ALES/YDS sonuç PDF'ini veya e-Devlet Mezuniyet Belgesi PDF'ini seçin "
+            "(ya da dosyayı doğrudan bu pencereye sürükleyip bırakın)."
+        )
+        self.import_pdf_btn.clicked.connect(self._on_import_pdf_clicked)
+
+        top_layout.addWidget(prof_lbl)
+        top_layout.addWidget(self.profile_combo)
+        top_layout.addWidget(self.new_profile_btn)
+        top_layout.addWidget(self.delete_profile_btn)
+        top_layout.addStretch()
+        top_layout.addWidget(self.import_pdf_btn)
+        outer.addWidget(top_bar)
+
+        self.pdf_status_lbl = QLabel("")
+        self.pdf_status_lbl.setWordWrap(True)
+        self.pdf_status_lbl.setStyleSheet("color: #34d399; font-weight: 600;")
+        self.pdf_status_lbl.setVisible(False)
+        outer.addWidget(self.pdf_status_lbl)
+
         intro = QLabel(
             "Eğitim düzeyi, bölüm, KPSS, YDS/ALES, yaş ve özel kotalar KESİN eleme kuralı olarak kullanılır: "
-            "tek bir zorunlu şart bile tutmazsa ilan 'Uygun Değil' sayılır, tüm şartlar tutarsa 'Başvurabilirsin' olarak işaretlenir."
+            "tek bir zorunlu şart bile tutmazsa ilan 'Uygun Değil' sayılır, tüm şartlar tutarsa 'Başvurabilirsin' olarak işaretlenir. "
+            "İpucu: ÖSYM KPSS veya e-Devlet Mezuniyet PDF'ini doğrudan buraya sürükleyip bırakabilirsiniz."
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #94a3b8; padding-bottom: 4px;")
@@ -316,3 +375,125 @@ class ProfileWidget(QWidget):
 
     def _emit_save(self, reanalyze: bool) -> None:
         self.profile_saved.emit(self.build_profile(), reanalyze)
+
+    # --- Multi-Profile Management ---
+
+    def set_profiles(self, profiles: list[dict[str, Any]], active_id: str) -> None:
+        self._loading_profiles = True
+        try:
+            self.profile_combo.clear()
+            selected_idx = 0
+            for idx, entry in enumerate(profiles):
+                pid = str(entry.get("id") or "")
+                name = str(entry.get("name") or pid)
+                self.profile_combo.addItem(name, pid)
+                if pid == active_id:
+                    selected_idx = idx
+            if self.profile_combo.count() > 0:
+                self.profile_combo.setCurrentIndex(selected_idx)
+            self.delete_profile_btn.setEnabled(len(profiles) > 1)
+        finally:
+            self._loading_profiles = False
+
+    def _on_profile_combo_changed(self, idx: int) -> None:
+        if self._loading_profiles or idx < 0:
+            return
+        pid = str(self.profile_combo.itemData(idx) or "")
+        if pid:
+            self.pdf_status_lbl.setVisible(False)
+            self.profile_switched.emit(pid)
+
+    def _on_new_profile_clicked(self) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            "Yeni Profil Oluştur",
+            "Profil adı (ör. 'Ön Lisans Profili' veya 'Kardeşim / Eş'):",
+        )
+        if ok and name.strip():
+            self.profile_created.emit(name.strip())
+
+    def _on_delete_profile_clicked(self) -> None:
+        if self.profile_combo.count() <= 1:
+            return
+        pid = str(self.profile_combo.currentData() or "")
+        label = self.profile_combo.currentText()
+        if not pid:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Profili Sil",
+            f"'{label}' profilini silmek istediğinize emin misiniz?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.profile_deleted.emit(pid)
+
+    # --- PDF Profile Auto-Fill (Dialog + Drag-and-Drop) ---
+
+    def _on_import_pdf_clicked(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "KPSS / ALES / YDS veya Mezuniyet PDF'i Seçin",
+            str(Path.home()),
+            "PDF Belgeleri (*.pdf);;Tüm Dosyalar (*)",
+        )
+        if paths:
+            self.import_pdf_files(paths)
+
+    def import_pdf_files(self, paths: list[str]) -> list[str]:
+        """Parse one or more PDF files and merge extracted fields into the form."""
+        current = self.build_profile()
+        all_changes: list[str] = []
+        detected_types: list[str] = []
+        errors: list[str] = []
+
+        for p in paths:
+            try:
+                parsed = parse_profile_from_pdf(p, enable_ocr=True)
+                if parsed.has_any_data():
+                    current, changes = merge_into_profile(current, parsed)
+                    all_changes.extend(changes)
+                    for dt in parsed.detected_doc_types:
+                        if dt not in detected_types:
+                            detected_types.append(dt)
+                else:
+                    errors.append(f"{Path(p).name}: tanınabilir KPSS/mezuniyet verisi bulunamadı")
+            except Exception as exc:
+                errors.append(f"{Path(p).name}: {exc}")
+
+        if all_changes:
+            self.load_profile(current)
+            doc_info = f" ({', '.join(detected_types)})" if detected_types else ""
+            msg = f"PDF'den otomatik dolduruldu{doc_info}: {' • '.join(all_changes[:6])}. Kaydetmek için aşağıdaki butona basın."
+            self.pdf_status_lbl.setStyleSheet("color: #34d399; font-weight: 600;")
+            self.pdf_status_lbl.setText(msg)
+            self.pdf_status_lbl.setVisible(True)
+            self.pdf_imported.emit(msg)
+        elif errors:
+            msg = "PDF okunamadı: " + "; ".join(errors[:2])
+            self.pdf_status_lbl.setStyleSheet("color: #fbbf24; font-weight: 600;")
+            self.pdf_status_lbl.setText(msg)
+            self.pdf_status_lbl.setVisible(True)
+            self.pdf_imported.emit(msg)
+        return all_changes
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            urls = event.mimeData().urls()
+            if any(u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf") for u in urls):
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasUrls():
+            pdf_paths = [
+                u.toLocalFile()
+                for u in event.mimeData().urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(".pdf")
+            ]
+            if pdf_paths:
+                self.import_pdf_files(pdf_paths)
+                event.acceptProposedAction()
+                return
+        event.ignore()

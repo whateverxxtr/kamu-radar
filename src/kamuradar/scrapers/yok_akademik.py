@@ -40,6 +40,8 @@ _YOK_SKIP_TERMS = (
     "sonuçları",
     "ön değerlendirme",
     "sözlü sınav tarihleri",
+    "yedek aday",
+    "mülakat",
 )
 
 _TRAILING_DATE_RE = re.compile(r"(\d{2}\.\d{2}\.\d{4})\s*$")
@@ -49,20 +51,31 @@ class YokAkademikScraper(BaseScraper):
     source_id = "yok_akademik"
     display_name = "YÖK Akademik & Personel Duyuruları"
     homepage_url = "https://personel.yok.gov.tr/tr/announcements-all"
-    description = "Yükseköğretim Kurulu (YÖK) personel ve akademik duyuruları"
+    main_announcements_url = "https://www.yok.gov.tr/tr/announcements"
+    description = "Yükseköğretim Kurulu (YÖK) personel, akademik ve münhal kadro duyuruları"
 
     def fetch(
         self,
         settings: AppSettings,
         progress: ProgressCallback | None = None,
     ) -> list[JobPosting]:
+        self.reset_followup_notices()
         if progress:
             progress("YÖK personel ve akademik duyuruları taranıyor...")
 
+        entries: list[dict] = []
+        seen_urls: set[str] = set()
         with build_http_client(timeout=20.0) as client:
-            resp = client.get(self.homepage_url)
-            resp.raise_for_status()
-            entries = self._parse_listing(resp.text)
+            for list_url in (self.homepage_url, self.main_announcements_url):
+                try:
+                    resp = client.get(list_url)
+                    if resp.status_code == 200:
+                        for item in self._parse_listing(resp.text, base_url=list_url):
+                            if item["url"] not in seen_urls:
+                                seen_urls.add(item["url"])
+                                entries.append(item)
+                except Exception:
+                    continue
 
             cutoff = date.today() - timedelta(days=90)
             recent = [
@@ -130,16 +143,17 @@ class YokAkademikScraper(BaseScraper):
 
             return postings
 
-    def _parse_listing(self, html_text: str) -> list[dict]:
+    def _parse_listing(self, html_text: str, *, base_url: str | None = None) -> list[dict]:
         soup = BeautifulSoup(html_text, "lxml")
+        base = base_url or self.homepage_url
         entries: list[dict] = []
         seen: set[str] = set()
 
         for a in soup.find_all("a", href=True):
             href = (a.get("href") or "").strip()
-            if "announcements-detail" not in href:
+            if "announcements-detail" not in href and "/announcements/" not in href:
                 continue
-            full_url = urljoin(self.homepage_url, href)
+            full_url = urljoin(base, href)
             if full_url in seen:
                 continue
 
@@ -148,6 +162,11 @@ class YokAkademikScraper(BaseScraper):
                 continue
             low = tr_lower(raw_txt)
             if any(sk in low for sk in _YOK_SKIP_TERMS):
+                self.record_followup_notice(
+                    title=raw_txt[:240],
+                    url=full_url,
+                    institution="Yükseköğretim Kurulu (YÖK)",
+                )
                 continue
             if not any(rel in low for rel in _YOK_RELEVANT_TERMS):
                 continue

@@ -7,11 +7,17 @@ from typing import Callable
 from kamuradar.analyzer.engine import EligibilityEngine
 from kamuradar.core.database import Database, utc_now_iso
 from kamuradar.core.models import (
+    AppSettings,
     EligibilityAnalysis,
     ScanSummary,
     SourceScanResult,
 )
 from kamuradar.scrapers.registry import get_enabled_scrapers
+from kamuradar.services.followup_tracker import (
+    classify_followup_type,
+    is_followup_title,
+    match_and_record_followups,
+)
 from kamuradar.services.notifier import DesktopNotifier
 
 
@@ -29,10 +35,15 @@ class ScanService:
         self.db = db
         self._explicit_notifier = notifier
 
-    def _get_notifier(self, ntfy_url: str) -> DesktopNotifier:
+    def _get_notifier(self, settings: AppSettings) -> DesktopNotifier:
         if self._explicit_notifier is not None:
             return self._explicit_notifier
-        return DesktopNotifier(ntfy_url=ntfy_url)
+        return DesktopNotifier(
+            ntfy_url=settings.ntfy_url,
+            telegram_bot_token=settings.telegram_bot_token,
+            telegram_chat_id=settings.telegram_chat_id,
+            discord_webhook_url=settings.discord_webhook_url,
+        )
 
     def run_scan(
         self,
@@ -46,16 +57,18 @@ class ScanService:
         settings = self.db.get_settings()
         profile = self.db.get_profile()
         scrapers = get_enabled_scrapers(settings.enabled_sources)
-        notifier = self._get_notifier(settings.ntfy_url)
+        notifier = self._get_notifier(settings)
 
         source_results: list[SourceScanResult] = []
         total_fetched = 0
         total_new = 0
+        collected_followups: list[dict[str, str]] = []
 
         for scraper in scrapers:
             if progress:
                 progress(f"Taranıyor: {scraper.display_name}...")
             try:
+                scraper.reset_followup_notices()
                 postings = scraper.fetch(settings, progress=progress)
                 new_in_source = 0
                 for job in postings:
@@ -63,6 +76,19 @@ class ScanService:
                     job.id = job_id
                     if is_new:
                         new_in_source += 1
+                    # Also treat fetched postings mentioning ek süre / düzeltme as potential follow-ups
+                    if is_followup_title(job.title):
+                        collected_followups.append(
+                            {
+                                "source": job.source,
+                                "title": job.title,
+                                "url": job.url,
+                                "institution": job.institution,
+                                "alert_type": classify_followup_type(job.title),
+                            }
+                        )
+                if scraper.last_followup_notices:
+                    collected_followups.extend(scraper.last_followup_notices)
                 total_fetched += len(postings)
                 total_new += new_in_source
                 source_results.append(
@@ -83,6 +109,10 @@ class ScanService:
                         error=str(exc),
                     )
                 )
+
+        # Match follow-up notices (düzeltme, ek süre, iptal, mülakat, sonuç) against favori/basvuruldu jobs
+        new_followups = match_and_record_followups(self.db, collected_followups)
+        followup_count = len(new_followups)
 
         # Analyze active pending/new postings
         engine = EligibilityEngine(settings)
@@ -105,7 +135,7 @@ class ScanService:
             if analysis.verdict == "uygun":
                 eligible_count += 1
 
-        # Send desktop/ntfy notifications for newly matched active postings
+        # Send desktop/ntfy/Telegram/Discord notifications for newly matched active postings
         notified_count = 0
         reminded_count = 0
         if notify and settings.desktop_notifications:
@@ -131,6 +161,14 @@ class ScanService:
                         self.db.mark_deadline_reminded(job_id, th)
                     reminded_count = len(sent_pairs)
 
+            # Follow-up alerts for favorited/applied postings
+            if new_followups:
+                if progress:
+                    progress(f"{len(new_followups)} takip ilanı için güncelleme/mülakat bildirimi gönderiliyor...")
+                sent_followup_ids = notifier.notify_followup_alerts(new_followups)
+                if sent_followup_ids:
+                    self.db.mark_followup_alerts_notified(sent_followup_ids)
+
         finished_at = utc_now_iso()
         summary = ScanSummary(
             started_at=started_at,
@@ -142,6 +180,7 @@ class ScanService:
             eligible_count=eligible_count,
             notified_count=notified_count,
             reminded_count=reminded_count,
+            followup_count=followup_count,
         )
         self.db.record_scan_log(
             started_at=started_at,
@@ -153,6 +192,7 @@ class ScanService:
             notified_count=notified_count,
             details={
                 "reminded_count": reminded_count,
+                "followup_count": followup_count,
                 "sources": [
                     {
                         "source": sr.source,

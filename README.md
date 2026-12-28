@@ -2,37 +2,26 @@
 
 **KamuRadar**, Türkiye'deki resmi kamu personel alım portallarını (memur, 4/B sözleşmeli, sürekli/geçici işçi, akademik personel) periyodik olarak tarayan, yerel **Ollama** yapay zeka modeli ile senin profiline uygunluğunu inceleyen ve uygun ilan çıktığında **Linux masaüstü bildirimi** gönderen açık kaynaklı bir Qt6 (`PySide6`) masaüstü uygulamasıdır.
 
-## Özellikler (v0.4.0)
+## Özellikler (v0.5.0)
 
-- **Tek Tıkla Uygulama İçi & CLI Güncelleme (`kamuradar update`):**
-  - Açılışta GitHub'dan hem yeni sürümleri hem de `main` dalındaki geliştirme commit'lerini otomatik kontrol eder; güncelleme varsa üstte **Şimdi Güncelle** şeridi açılır.
-  - Mevcut sanal ortamı (`~/.local/share/kamuradar-app/.venv`) bozmadan ve PySide6'yı tekrar indirmeden saniyeler içinde yalnızca KamuRadar paketini günceller; **profilini ve kayıtlı ilan veritabanını korur**, ardından tek tıkla uygulamayı yeniden başlatır.
-  - Terminalden `kamuradar update` veya `kamuradar update --check` ile de kullanılabilir.
-- **Kesin İkili Uygunluk (Yüzdelik Skor / "Kısmen Uygun" Yok):**
-  - Saçma `%70 uygun` veya `Kısmen Uygun` tahminleri tamamen kaldırıldı. Her ilan için kesin karar verilir: **✓ Başvurabilirsin**, **✕ Uygun Değil** veya detay metni siteden çekilemediyse **? Metin Eksik**.
-  - **7 Zorunlu Şart Kapısı (Hepsi Sağlanmazsa Otomatik Ret):** Eğitim Düzeyi (`KPSSP94` lise / `KPSSP93` önlisans / `KPSSP3` lisans kesin ayrımı), Mezuniyet Bölümü / ÖSYM Nitelik Kodu (`4001`/`3001`/`2001` genel mezuniyet hariç bölüm metinde yoksa anında ret), KPSS Türü ve Taban Puanı, Yaş Sınırı, YDS/ALES, Özel Şartlar (Engelli/EKPSS ve Eski Hükümlü/TMY kotası varsayılan kapalı) ve Şehir Tercihi.
-  - **Python Tarafında Sert Doğrulama + İlandan Kanıt:** Yerel Ollama `temperature=0.0` ile pozisyon bazlı 7 boolean şartı ve ilandan birebir kanıt alıntısını döndürür; tek bir şart bile `false` ise veya eşleşen pozisyon boşsa Python katmanı kararı zorla `Uygun Değil` yapar.
-  - **Sadece Başvurabileceklerim Filtresi & Bildirimi:** Tek tıkla yalnızca gerçekten başvurabileceğin ilanları süz; masaüstü ve `ntfy` bildirimleri yalnızca **✓ Başvurabilirsin** kararı çıkan aktif ilanlar için gider.
-- **Yalnızca Aktif / Başlamamış İlanlar:** Başvuru tarihi geçmiş ilanlar varsayılan olarak otomatik gizlenir ve bildirim atmaz; yalnızca başvurusu devam eden veya henüz başlamamış ilanlar listelenir (kalan gün sayısı ile).
-- **7 Resmi Kamu Kaynağı (Hepsi Dahil):**
+- **Tek Bakışta Kadro Özet Rozetleri:** Her ilanın karar raporunda, bildirimlerinde, karşılaştırma tablosunda ve mobil PWA'da **Mülakat (Yok / Var)**, **Kontenjan**, **Başvuru Kanalı** (Kariyer Kapısı / İŞKUR / ÖSYM / Şahsen) ve **Kadro/Sözleşme Tipi** (4/B, 657 Kadrolu, 4/D Sürekli İşçi, 375 KHK Bilişim, Akademik) renkli rozetler olarak otomatik çıkarılır.
+- **Karşılaştırma Matrisi & Aylık Başvuru Takvimi Sekmesi:** Başvurabileceğin ve favorilediğin ilanları mülakat, kontenjan, KPSS, evrak durumu ve kalan güne göre yan yana kıyasla; interaktif aylık takvimde kapanış günlerini renk kodlu gör ve `.ics` olarak dışa aktar.
+- **KPSS / Mezuniyet PDF'inden Otomatik Profil Doldurma + Çoklu Profil:** ÖSYM KPSS/ALES/YDS sonuç PDF'ini veya e-Devlet Mezuniyet Belgesi PDF'ini tek tıkla seç (veya sürükleyip bırak) — puanların, bölümün, eğitim düzeyin ve doğum yılın otomatik dolsun. Birden fazla profil oluşturup tek tıkla geçiş yap.
+- **Düzeltme / Ek Süre / Mülakat & Sonuç Takip Uyarıları:** Favori veya başvurduğun ilanlarla ilgili yeni bir süre uzatımı, düzeltme, iptal, sözlü sınav veya sonuç listesi yayınlandığında otomatik eşleştirilir, ana pencerede sarı uyarı bandında ve `Evrak & Takip` sekmesinde gösterilir, anında bildirim atılır.
+- **Mobil Web Uygulaması (PWA) & Uygulama İçi Canlı Sunucu:** Ayarlar'dan tek tıkla Mobil Web Sunucusunu başlat, aynı Wi-Fi veya Tailscale ağındaki telefondan açıp **Ana Ekrana Ekle** diyerek ilanları, evrak listesini ve AI sohbeti telefonundan yönet.
+- **Telegram Bot, Discord Webhook, ntfy ve COSMIC Masaüstü Bildirimleri:** Masaüstü `libnotify` bildirimlerine ek olarak Telegram Bot, Discord Webhook ve `ntfy` kanallarına zengin formatlı uyarılar ve tek tıkla çoklu kanal testi.
+- **9 Resmi Kamu Kaynağı (Hepsi Dahil):**
   - **Kariyer Kapısı (`kariyerkapisi.gov.tr`)** — resmi RSS akışı + detay ve alt pozisyon API'si
   - **T.C. Resmî Gazete (`resmigazete.gov.tr`)** — Çeşitli İlanlar PDF duyuruları + otomatik ihale/imar elemesi
   - **İŞKUR Kamu İş İlanları (`esube.iskur.gov.tr`)** — daimi/geçici kamu işçi ve büro işçisi ilanları
   - **ÖSYM KPSS (`osym.gov.tr`)** — merkezi yerleştirme, tercih kılavuzu ve başvuru duyuruları
-  - **YÖK Personel & Akademik (`personel.yok.gov.tr`)** — YÖK personel/akademik duyuruları
-  - **SBB Kamu İlan Portalı (`kamuilan.sbb.gov.tr`)** ve **Basın İlan Kurumu (`ilan.gov.tr`)** — Türkiye IP'si ile aktif
-- **Türkçe OCR & ÖSYM Nitelik Kodu Çözümleyici:**
-  - Taranmış (görsel) PDF ilanlarında `pypdf` boş döndüğünde otomatik `tesseract -l tur` + `pdftoppm` devreye girer.
-  - `4001`, `4531`, `3249`, `6225`, `6551`, `7304` gibi ÖSYM KPSS nitelik kodlarını otomatik tespit edip profille eşleştirir ve Ollama bağlamına ekler.
-- **Ollama Yapay Zeka, İlanla Sohbet & Evrak Takibi:**
-  - **"İlana Sor (AI)"** sekmesi: seçili ilan veya 20 sayfalık PDF hakkında yerel Ollama'ya doğrudan soru sor (*"Mülakat var mı?"*, *"Hangi belgeler lazım?"*, *"Maaş katsayısı ne?"*)
-  - **Evrak & Takip** sekmesi: otomatik çıkarılan evrak kontrol listesi (tiklenebilir), başvuru aşaması (*Hazırlık → Başvuruldu → Evrak Teslim → Mülakat → Asil/Yedek*) ve kişisel notlar
-  - **Son 3 Gün & 1 Gün Hatırlatıcısı:** Favori ve uygun ilanların son başvuru tarihine 3 gün ve 1 gün kala öncelikli COSMIC bildirimi
-- **CachyOS COSMIC / Wayland & Mobil Uygulama Hazırlığı:**
-  - COSMIC (`cosmic-comp` Wayland + tiling), KDE Plasma ve Hyprland uyumlu koyu tema Qt6 arayüzü, SNI sistem tepsisi ve `QLocalServer` tek-örnek pencere koruması
-  - `cosmic-notifications` uyumlu `libnotify` bildirimleri + isteğe bağlı **`ntfy`** telefon bildirimi
-  - **`.ics` Takvim (3g/1g alarmlı)** ve **`.csv` (Excel/LibreOffice)** dışa aktarma
-  - Mobil uygulama entegrasyonu için yerel **REST API sunucusu (`kamuradar serve`)**
+  - **YÖK Personel & Akademik (`personel.yok.gov.tr` + `yok.gov.tr`)** — akademik kadro, sözlü sınav ve yedek duyuruları
+  - **ÇŞİDB Yerel Yönetimler (`yerelyonetimler.csb.gov.tr`)** — belediye memur, zabıta, itfaiye ve mühendis alımları
+  - **Adalet Bakanlığı PGM (`pgm.adalet.gov.tr`)** — sözleşmeli mühendis, bilişim, zabıt katibi ve mülakat/sonuç duyuruları
+  - **SBB Kamu İlan Portalı (`kamuilan.sbb.gov.tr`)** ve **Basın İlan Kurumu (`ilan.gov.tr`)** — doğrudan PDF/OCR destekli
+- **Tek Tıkla Uygulama İçi Güncelleme (`↑ Güncelleme Var`):** GitHub'dan yeni sürümleri ve `main` commit'lerini otomatik algılar; profilini ve veritabanını koruyarak tek tıkla güncelleyip yeniden başlatır.
+- **Kesin İkili Uygunluk (Yüzdelik Skor / "Kısmen Uygun" Yok):** 7 zorunlu şart kapısı + Python sert doğrulamalı yerel Ollama (`qwen3.5:9b`, `qwen3:8b`, `qwen2.5:7b` vb. otomatik seçim + `think: false`) ile yalnızca **✓ Başvurabilirsin**, **✕ Uygun Değil** veya **? Metin Eksik** kararı verir.
+- **Türkçe OCR, ÖSYM Nitelik Kodları & Evrak/Sohbet Takibi:** Taranmış PDF'lerde otomatik `tesseract -l tur`, ÖSYM nitelik kodu çözümleme, tiklenebilir evrak kontrol listesi, **İlana Sor (AI)** sohbeti ve 3g/1g son başvuru hatırlatıcısı.
 
 ---
 

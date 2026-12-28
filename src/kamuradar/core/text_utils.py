@@ -529,3 +529,122 @@ def parse_csv_items(raw: str) -> list[str]:
             seen.add(tr_lower(cleaned))
             items.append(cleaned)
     return items
+
+
+# --- Summary Badge Extraction (Mülakat, Kontenjan, Başvuru Kanalı, Kadro Tipi) ---
+
+_NO_INTERVIEW_PATTERNS = (
+    r"yazılı\s*(?:ve/?veya)?\s*sözlü\s+sınav\s+yapılmaksızın",
+    r"sözlü\s+(?:ve/?veya\s+uygulamalı\s+)?sınav\s+yapılmaksızın",
+    r"sözlü\s+sınav\s+olmaksızın",
+    r"mülakat\s+yapılmaksızın",
+    r"mülakat\s+olmaksızın",
+    r"mülakatsız",
+    r"sınav\s+yapılmaksızın\s+(?:doğrudan\s+)?kpss",
+    r"doğrudan\s+kpss\s+(?:\([ab]\)\s+grubu\s+)?puan\s+sıralaması",
+    r"sadece\s+kpss\s+puan\s+sıralaması",
+    r"merkezi\s+yerleştirme",
+)
+
+_YES_INTERVIEW_PATTERNS = (
+    r"sözlü\s+sınav",
+    r"mülakat",
+    r"uygulamalı\s+sınav",
+    r"yazılı\s+ve\s+sözlü",
+    r"giriş\s+sınavı\s+sözlü",
+)
+
+_QUOTA_PATTERNS = (
+    re.compile(
+        r"toplam(?:da)?\s+(\d{1,5}(?:\.\d{3})?)\s*(?:\(\s*[^)]{1,40}\s*\)\s*)?"
+        r"(?:adet\s+)?(?:kişi|personel|memur|işçi|kadro|pozisyon|sözleşmeli|mühendis|uzman|büro|destek|öğretim)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(\d{1,5}(?:\.\d{3})?)\s*(?:\(\s*[^)]{1,40}\s*\)\s*)?"
+        r"(?:adet\s+)?(?:sözleşmeli\s+(?:bilişim\s+)?personel|sürekli\s+işçi|geçici\s+işçi|"
+        r"kamu\s+işçisi|memur|zabıta\s+memuru|itfaiye\s+eri|uzman\s+yardımcısı|müfettiş\s+yardımcısı|"
+        r"bilişim\s+personeli|destek\s+personeli|büro\s+personeli|mühendis|personel|işçi|kadro|pozisyon)"
+        r"(?:i|ı|u|ü|in|ın|un|ün)?\s+(?:alın|alım|istihdam|atama|açıl)",
+        re.IGNORECASE,
+    ),
+)
+
+_NON_QUOTA_NUMBERS = {4, 375, 657, 2547, 2914, 4857, 5510, 6331, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027, 2028}
+
+
+def _parse_quota_number(raw_num: str) -> int | None:
+    cleaned = raw_num.replace(".", "").strip()
+    if not cleaned.isdigit():
+        return None
+    val = int(cleaned)
+    if val <= 0 or val > 50000 or val in _NON_QUOTA_NUMBERS:
+        return None
+    return val
+
+
+def extract_job_badges_heuristic(
+    title: str,
+    text: str,
+    *,
+    source: str = "",
+    category: str = "",
+) -> dict[str, str]:
+    """Deterministically extract 4 summary card badges from Turkish public job text."""
+    combined_title = tr_lower(title or "")
+    sample = tr_lower(f"{title or ''}\n{(text or '')[:18000]}")
+
+    # 1. Mülakat / Sözlü Sınav durumu (check explicit negation FIRST)
+    interview_status = ""
+    if source == "osym" or any(re.search(pat, sample) for pat in _NO_INTERVIEW_PATTERNS):
+        interview_status = "yok"
+    elif any(re.search(pat, sample) for pat in _YES_INTERVIEW_PATTERNS):
+        interview_status = "var"
+
+    # 2. Kontenjan sayısı
+    quota_count = ""
+    for pat in _QUOTA_PATTERNS:
+        m = pat.search(sample)
+        if m:
+            num = _parse_quota_number(m.group(1))
+            if num is not None:
+                quota_count = f"{num} kişi"
+                break
+
+    # 3. Başvuru Kanalı
+    application_channel = ""
+    if source == "kariyer_kapisi" or "kariyer kapısı" in sample or "isealimkariyerkapisi" in sample:
+        application_channel = "Kariyer Kapısı (e-Devlet)"
+    elif source == "iskur" or "esube.iskur.gov.tr" in sample or "işkur" in sample:
+        application_channel = "İŞKUR"
+    elif source == "osym" or "ais.osym.gov.tr" in sample or "ösym aday işlemleri" in sample:
+        application_channel = "ÖSYM (AİS)"
+    elif "e-devlet" in sample or "turkiye.gov.tr" in sample:
+        application_channel = "e-Devlet"
+    elif "şahsen" in sample or "posta yoluyla" in sample or "iadeli taahhütlü" in sample:
+        application_channel = "Şahsen / Posta"
+    elif "online başvuru" in sample or "internet adresinden" in sample or "web adresinden" in sample:
+        application_channel = "Kurum Web Sitesi"
+
+    # 4. Kadro / Sözleşme Tipi
+    salary_or_contract = ""
+    if "375 sayılı" in sample and "bilişim" in sample:
+        salary_or_contract = "375 KHK Sözleşmeli Bilişim"
+    elif "4/b" in sample or "4-b" in sample or "sözleşmeli personel" in sample or category == "sozlesmeli":
+        salary_or_contract = "4/B Sözleşmeli"
+    elif "sürekli işçi" in sample or "4/d" in sample or "4857 sayılı" in sample:
+        salary_or_contract = "4/D Sürekli İşçi"
+    elif "geçici işçi" in sample or category == "isci":
+        salary_or_contract = "Kamu İşçisi"
+    elif "2547 sayılı" in sample or category == "akademik" or "öğretim üyesi" in combined_title or "araştırma görevlisi" in combined_title:
+        salary_or_contract = "Akademik (2547)"
+    elif "657 sayılı" in sample or "kadrolu" in sample or category == "memur" or "memur" in combined_title:
+        salary_or_contract = "657 Kadrolu Memur"
+
+    return {
+        "interview_status": interview_status,
+        "quota_count": quota_count,
+        "application_channel": application_channel,
+        "salary_or_contract": salary_or_contract,
+    }
+

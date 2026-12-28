@@ -14,6 +14,9 @@ from kamuradar.core.models import (
 )
 
 
+from kamuradar.core.text_utils import extract_job_badges_heuristic
+
+
 class EligibilityEngine:
     """Evaluates strict binary eligibility with conjunctive hard gates + Ollama verification."""
 
@@ -55,6 +58,12 @@ class EligibilityEngine:
         assert job.id is not None, "Job must be persisted before analysis"
         pre = run_prefilter(job, profile)
         now = utc_now_iso()
+        badges = extract_job_badges_heuristic(
+            job.title,
+            job.raw_text or job.summary,
+            source=job.source,
+            category=job.category,
+        )
 
         # 1. Deterministic hard reject (department/education/KPSS/age/quota/city mismatch)
         if pre.hard_reject:
@@ -74,6 +83,10 @@ class EligibilityEngine:
                 osym_codes=pre.osym_codes,
                 extracted_deadline=pre.extracted_deadline,
                 extracted_kpss=pre.extracted_kpss,
+                interview_status=badges["interview_status"],
+                quota_count=badges["quota_count"],
+                application_channel=badges["application_channel"],
+                salary_or_contract=badges["salary_or_contract"],
                 model_used="strict-prefilter",
                 analyzed_at=now,
             )
@@ -95,6 +108,10 @@ class EligibilityEngine:
                 osym_codes=pre.osym_codes,
                 extracted_deadline=pre.extracted_deadline,
                 extracted_kpss=pre.extracted_kpss,
+                interview_status=badges["interview_status"],
+                quota_count=badges["quota_count"],
+                application_channel=badges["application_channel"],
+                salary_or_contract=badges["salary_or_contract"],
                 model_used="missing-text",
                 analyzed_at=now,
             )
@@ -116,6 +133,10 @@ class EligibilityEngine:
                 osym_codes=pre.osym_codes,
                 extracted_deadline=pre.extracted_deadline,
                 extracted_kpss=pre.extracted_kpss,
+                interview_status=badges["interview_status"],
+                quota_count=badges["quota_count"],
+                application_channel=badges["application_channel"],
+                salary_or_contract=badges["salary_or_contract"],
                 model_used="profile-missing",
                 analyzed_at=now,
             )
@@ -178,6 +199,10 @@ class EligibilityEngine:
                         osym_codes=pre.osym_codes,
                         extracted_deadline=parsed.get("extracted_deadline") or pre.extracted_deadline,
                         extracted_kpss=parsed.get("extracted_kpss") or pre.extracted_kpss,
+                        interview_status=parsed.get("interview_status") or badges["interview_status"],
+                        quota_count=parsed.get("quota_count") or badges["quota_count"],
+                        application_channel=parsed.get("application_channel") or badges["application_channel"],
+                        salary_or_contract=parsed.get("salary_or_contract") or badges["salary_or_contract"],
                         model_used=f"ollama:{model_name}",
                         analyzed_at=now,
                         raw_response=raw[:4000],
@@ -204,6 +229,10 @@ class EligibilityEngine:
                 osym_codes=pre.osym_codes,
                 extracted_deadline=pre.extracted_deadline,
                 extracted_kpss=pre.extracted_kpss,
+                interview_status=badges["interview_status"],
+                quota_count=badges["quota_count"],
+                application_channel=badges["application_channel"],
+                salary_or_contract=badges["salary_or_contract"],
                 model_used="prefilter-only",
                 analyzed_at=now,
             )
@@ -223,6 +252,10 @@ class EligibilityEngine:
             osym_codes=pre.osym_codes,
             extracted_deadline=pre.extracted_deadline,
             extracted_kpss=pre.extracted_kpss,
+            interview_status=badges["interview_status"],
+            quota_count=badges["quota_count"],
+            application_channel=badges["application_channel"],
+            salary_or_contract=badges["salary_or_contract"],
             model_used="prefilter-only",
             analyzed_at=now,
         )

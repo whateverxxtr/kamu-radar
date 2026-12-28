@@ -41,6 +41,7 @@ from kamuradar.core.database import Database
 from kamuradar.core.models import (
     APPLICATION_STAGES,
     CHECK_LABELS,
+    FOLLOWUP_ALERT_LABELS,
     JOB_CATEGORIES,
     USER_STATUS_LABELS,
     VERDICT_LABELS,
@@ -50,6 +51,7 @@ from kamuradar.core.models import (
     UserProfile,
 )
 from kamuradar.core.text_utils import days_until_deadline, parse_turkish_date
+from kamuradar.gui.compare_calendar_widget import CompareCalendarWidget
 from kamuradar.gui.icons import create_app_icon
 from kamuradar.gui.profile_widget import ProfileWidget
 from kamuradar.gui.settings_widget import SettingsWidget
@@ -64,6 +66,7 @@ from kamuradar.gui.workers import (
     UpdateCheckWorker,
 )
 from kamuradar.scrapers.registry import get_all_scrapers
+from kamuradar.services.api_server import EmbeddedApiServerManager
 from kamuradar.services.exporter import export_jobs_to_csv, export_jobs_to_ics
 from kamuradar.services.updater import UpdateApplyResult, UpdateCheckResult, relaunch_app
 
@@ -88,11 +91,13 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._current_jobs: list[JobWithAnalysis] = []
         self._selected_job_id: int | None = None
+        self._latest_followup_job_id: int | None = None
         self._chat_histories: dict[int, list[dict[str, str]]] = {}
         self._last_update_check: UpdateCheckResult | None = None
         self._last_update_check_ts: float = 0.0
         self._notified_update_commit: str = ""
         self._update_check_silent = True
+        self._mobile_server = EmbeddedApiServerManager()
 
         self._scan_worker: ScanWorker | None = None
         self._reanalyze_job_worker: ReanalyzeJobWorker | None = None
@@ -196,12 +201,12 @@ class MainWindow(QMainWindow):
         ob_layout = QHBoxLayout(self.onboarding_bar)
         ob_layout.setContentsMargins(8, 4, 8, 4)
         ob_lbl = QLabel(
-            "Profilin henüz tanımlanmadı. Bölümünü, KPSS puanlarını ve tercihlerini girerek kesin 'Başvurabilirsin / Uygun Değil' kontrolünü başlat."
+            "Profilin henüz tanımlanmadı. Bölümünü, KPSS puanlarını (veya ÖSYM PDF'ini) ekleyerek kesin 'Başvurabilirsin / Uygun Değil' kontrolünü başlat."
         )
         ob_lbl.setStyleSheet("color: #dbeafe; border: none;")
         ob_btn = QPushButton("Profilimi Doldur")
         ob_btn.setObjectName("primaryBtn")
-        ob_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+        ob_btn.clicked.connect(lambda: self.tabs.setCurrentWidget(self.profile_widget))
         ob_layout.addWidget(ob_lbl, 1)
         ob_layout.addWidget(ob_btn)
         root.addWidget(self.onboarding_bar)
@@ -228,11 +233,42 @@ class MainWindow(QMainWindow):
         self.update_bar.hide()
         root.addWidget(self.update_bar)
 
-        # Main Tabs
+        # Follow-up alerts banner (ek süre, düzeltme, iptal, mülakat, sonuç for favori/basvuruldu jobs)
+        self.followup_bar = QFrame()
+        self.followup_bar.setStyleSheet(
+            "QFrame { background-color: #451a03; border: 1px solid #f59e0b; border-radius: 8px; padding: 6px 10px; }"
+        )
+        fu_layout = QHBoxLayout(self.followup_bar)
+        fu_layout.setContentsMargins(8, 4, 8, 4)
+        fu_layout.setSpacing(8)
+        self.followup_bar_lbl = QLabel("")
+        self.followup_bar_lbl.setStyleSheet("color: #fde68a; font-weight: 600; border: none;")
+        self.followup_bar_lbl.setWordWrap(True)
+        self.followup_inspect_btn = QPushButton("İlgili İlana Git")
+        self.followup_inspect_btn.setObjectName("primaryBtn")
+        self.followup_inspect_btn.clicked.connect(self._inspect_latest_followup)
+        self.followup_seen_btn = QPushButton("Okundu İşaretle")
+        self.followup_seen_btn.clicked.connect(self._mark_all_followups_seen)
+        fu_layout.addWidget(self.followup_bar_lbl, 1)
+        fu_layout.addWidget(self.followup_inspect_btn)
+        fu_layout.addWidget(self.followup_seen_btn)
+        self.followup_bar.hide()
+        root.addWidget(self.followup_bar)
+
+        # Main Tabs (4 tabs)
         self.tabs = QTabWidget()
         self.jobs_tab = self._build_jobs_tab()
+
+        self.compare_calendar_widget = CompareCalendarWidget()
+        self.compare_calendar_widget.job_jump_requested.connect(self._jump_to_job)
+        self.compare_calendar_widget.export_ics_requested.connect(self._export_ics)
+
         self.profile_widget = ProfileWidget()
         self.profile_widget.profile_saved.connect(self._on_profile_saved)
+        self.profile_widget.profile_switched.connect(self._on_profile_switched)
+        self.profile_widget.profile_created.connect(self._on_profile_created)
+        self.profile_widget.profile_deleted.connect(self._on_profile_deleted)
+        self.profile_widget.pdf_imported.connect(self.status_lbl_safe_set)
 
         self.settings_widget = SettingsWidget()
         self.settings_widget.settings_saved.connect(self._on_settings_saved)
@@ -243,8 +279,12 @@ class MainWindow(QMainWindow):
         self.settings_widget.update_apply_requested.connect(
             lambda: self.start_apply_update(force=False)
         )
+        self.settings_widget.mobile_server_toggle_requested.connect(
+            self._on_toggle_mobile_server
+        )
 
         self.tabs.addTab(self.jobs_tab, "Kamu İlanları")
+        self.tabs.addTab(self.compare_calendar_widget, "Karşılaştırma && Takvim")
         self.tabs.addTab(self.profile_widget, "Profilim")
         self.tabs.addTab(self.settings_widget, "Ayarlar && Ollama")
         root.addWidget(self.tabs, 1)
@@ -477,8 +517,20 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(QLabel("Kişisel Notlar (sınav tarihi, evrak teslim adresi, hatırlatmalar):"))
         self.user_notes_edit = QPlainTextEdit()
-        self.user_notes_edit.setMaximumHeight(110)
+        self.user_notes_edit.setMaximumHeight(95)
         lay.addWidget(self.user_notes_edit, 1)
+
+        # Per-job follow-up notices box (düzeltme / ek süre / mülakat / sonuç)
+        self.job_followups_lbl = QLabel("Bu İlana Ait Güncelleme / Mülakat / Sonuç Duyuruları:")
+        self.job_followups_lbl.setStyleSheet("color: #fbbf24; font-weight: 700;")
+        self.job_followups_lbl.hide()
+        lay.addWidget(self.job_followups_lbl)
+
+        self.job_followups_browser = QTextBrowser()
+        self.job_followups_browser.setOpenExternalLinks(True)
+        self.job_followups_browser.setMaximumHeight(115)
+        self.job_followups_browser.hide()
+        lay.addWidget(self.job_followups_browser)
 
         save_row = QHBoxLayout()
         save_row.addStretch()
@@ -559,9 +611,19 @@ class MainWindow(QMainWindow):
         mins = max(15, int(settings.scan_interval_minutes))
         self.auto_timer.start(mins * 60 * 1000)
 
+    def status_lbl_safe_set(self, msg: str) -> None:
+        if hasattr(self, "status_lbl"):
+            self.status_lbl.setText(msg)
+
+    def _sync_profiles_ui(self) -> None:
+        self.profile_widget.set_profiles(
+            self.db.list_profiles(), self.db.get_active_profile_id()
+        )
+
     def _load_initial_state(self) -> None:
         profile = self.db.get_profile()
         settings = self.db.get_settings()
+        self._sync_profiles_ui()
         self.profile_widget.load_profile(profile)
         self.settings_widget.load_settings(settings)
         self.active_only_cb.blockSignals(True)
@@ -569,6 +631,7 @@ class MainWindow(QMainWindow):
         self.active_only_cb.blockSignals(False)
         self.onboarding_bar.setVisible(not profile.is_configured())
         self.refresh_stats()
+        self.refresh_followup_banner()
         self.refresh_jobs_table()
         self.settings_widget.check_ollama_now()
         if settings.auto_check_updates:
@@ -600,6 +663,66 @@ class MainWindow(QMainWindow):
         self.stat_kontrol.val_label.setText(str(stats["kontrol_et"]))  # type: ignore[attr-defined]
         self.stat_favori.val_label.setText(str(stats["favori"]))  # type: ignore[attr-defined]
         self.tray.update_badge(stats["uygun"])
+
+    def refresh_followup_banner(self) -> None:
+        unseen = self.db.list_followup_alerts(unseen_only=True, limit=20)
+        if not unseen:
+            self._latest_followup_job_id = None
+            self.followup_bar.hide()
+            return
+        top = unseen[0]
+        self._latest_followup_job_id = top.job_id
+        lbl = FOLLOWUP_ALERT_LABELS.get(top.alert_type, "Güncelleme")
+        extra = f" (+{len(unseen) - 1} duyuru daha)" if len(unseen) > 1 else ""
+        self.followup_bar_lbl.setText(
+            f"Takip Uyarısı [{lbl}]{extra}: {top.title}  ({top.job_institution or top.job_title[:50]})"
+        )
+        self.followup_bar.show()
+
+    def _inspect_latest_followup(self) -> None:
+        if self._latest_followup_job_id is not None:
+            self._jump_to_job(self._latest_followup_job_id, open_tracking_tab=True)
+
+    def _mark_all_followups_seen(self) -> None:
+        self.db.mark_followup_alerts_seen()
+        self.refresh_followup_banner()
+        self.status_lbl.setText("Takip duyuruları okundu olarak işaretlendi.")
+
+    def _jump_to_job(self, job_id: int, *, open_tracking_tab: bool = False) -> None:
+        """Switch to Kamu İlanları tab and highlight the specified job."""
+        self.tabs.setCurrentWidget(self.jobs_tab)
+        self._selected_job_id = job_id
+
+        # If filters hide this job, relax filters so it becomes visible
+        if not any(it.job.id == job_id for it in self._current_jobs):
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
+            self.only_eligible_cb.blockSignals(True)
+            self.only_eligible_cb.setChecked(False)
+            self.only_eligible_cb.blockSignals(False)
+            self.verdict_filter.blockSignals(True)
+            self.verdict_filter.setCurrentIndex(0)
+            self.verdict_filter.blockSignals(False)
+            self.category_filter.blockSignals(True)
+            self.category_filter.setCurrentIndex(0)
+            self.category_filter.blockSignals(False)
+            self.source_filter.blockSignals(True)
+            self.source_filter.setCurrentIndex(0)
+            self.source_filter.blockSignals(False)
+            self.status_filter.blockSignals(True)
+            self.status_filter.setCurrentIndex(0)
+            self.status_filter.blockSignals(False)
+            self.refresh_jobs_table()
+
+        for row_idx, item in enumerate(self._current_jobs):
+            if item.job.id == job_id:
+                self.table.selectRow(row_idx)
+                self.table.scrollToItem(self.table.item(row_idx, 0))
+                self._render_job_detail(item)
+                break
+        if open_tracking_tab:
+            self.detail_tabs.setCurrentWidget(self.tracking_tab)
 
     def refresh_jobs_table(self) -> None:
         verdict = "uygun" if self.only_eligible_cb.isChecked() else (str(self.verdict_filter.currentData() or "") or None)
@@ -688,6 +811,10 @@ class MainWindow(QMainWindow):
                     "</div>"
                 )
 
+        # Keep Compare & Calendar tab fed with the full unfiltered active list
+        all_for_compare = self.db.list_jobs(active_only=active_only, limit=400)
+        self.compare_calendar_widget.set_jobs(all_for_compare)
+
     @staticmethod
     def _format_deadline_cell(job, ana, today: date) -> tuple[str, str]:
         raw_disp = job.deadline or (ana.extracted_deadline if ana else "") or job.deadline_iso
@@ -753,6 +880,39 @@ class MainWindow(QMainWindow):
             return f"<ul style='margin:4px 0 8px 18px; padding:0;'>{lis}</ul>"
 
         banner_icon = "✓" if v_code == "uygun" else ("✕" if v_code == "uygun_degil" else "•")
+
+        # 4 Summary Badge Pills (Mülakat, Kontenjan, Başvuru Kanalı, Kadro Tipi)
+        badge_cells: list[str] = []
+        if ana and ana.interview_status == "yok":
+            badge_cells.append(
+                "<span style='background-color:#064e3b; color:#6ee7b7; padding:3px 9px; "
+                "font-size:11px; font-weight:700;'>✓ Mülakat: Yok</span>"
+            )
+        elif ana and ana.interview_status == "var":
+            badge_cells.append(
+                "<span style='background-color:#451a03; color:#fcd34d; padding:3px 9px; "
+                "font-size:11px; font-weight:700;'>! Mülakat: Var</span>"
+            )
+        if ana and ana.quota_count:
+            badge_cells.append(
+                f"<span style='background-color:#1e293b; color:#38bdf8; padding:3px 9px; "
+                f"font-size:11px; font-weight:700;'>Kontenjan: {esc(ana.quota_count)}</span>"
+            )
+        if ana and ana.salary_or_contract:
+            badge_cells.append(
+                f"<span style='background-color:#1e1b4b; color:#c4b5fd; padding:3px 9px; "
+                f"font-size:11px; font-weight:700;'>{esc(ana.salary_or_contract)}</span>"
+            )
+        if ana and ana.application_channel:
+            badge_cells.append(
+                f"<span style='background-color:#172554; color:#93c5fd; padding:3px 9px; "
+                f"font-size:11px; font-weight:700;'>{esc(ana.application_channel)}</span>"
+            )
+        badges_html = (
+            f"<div style='margin:6px 0 10px 0; line-height:2.1;'>{' &nbsp; '.join(badge_cells)}</div>"
+            if badge_cells
+            else ""
+        )
 
         # 7-gate checks table
         checks_html = ""
@@ -821,7 +981,8 @@ class MainWindow(QMainWindow):
             </table>
 
             <div style="font-size:12px; color:#38bdf8; font-weight:700; text-transform:uppercase;">{esc(job.institution or src_name)}</div>
-            <h2 style="margin:4px 0 8px 0; color:#f8fafc; font-size:16px;">{esc(job.title)}</h2>
+            <h2 style="margin:4px 0 6px 0; color:#f8fafc; font-size:16px;">{esc(job.title)}</h2>
+            {badges_html}
 
             <table style="width:100%; border-collapse:collapse; margin-bottom:10px; font-size:12px; color:#cbd5e1;">
                 <tr>
@@ -881,6 +1042,26 @@ class MainWindow(QMainWindow):
             self.checklist_widget.addItem(li)
 
         self.user_notes_edit.setPlainText(job.user_notes or "")
+
+        # Per-job follow-up alerts inside Evrak & Takip tab
+        job_alerts = self.db.list_followup_alerts(job_id=job.id) if job.id is not None else []
+        if job_alerts:
+            items_html = []
+            for al in job_alerts[:8]:
+                al_lbl = FOLLOWUP_ALERT_LABELS.get(al.alert_type, "Güncelleme")
+                dt_short = (al.detected_at or "")[:10]
+                items_html.append(
+                    f"<div style='margin-bottom:6px; padding:5px 8px; background:#271a07; border-left:3px solid #f59e0b;'>"
+                    f"<b style='color:#fbbf24;'>[{esc(al_lbl)}]</b> <span style='color:#94a3b8; font-size:11px;'>{esc(dt_short)}</span><br/>"
+                    f"<a href='{esc(al.url)}' style='color:#fde68a;'>{esc(al.title)}</a></div>"
+                )
+            self.job_followups_browser.setHtml("".join(items_html))
+            self.job_followups_lbl.show()
+            self.job_followups_browser.show()
+        else:
+            self.job_followups_lbl.hide()
+            self.job_followups_browser.hide()
+
         self._render_chat_transcript()
 
     # --- Checklist & Tracking Handlers ---
@@ -1061,10 +1242,13 @@ class MainWindow(QMainWindow):
         )
         if summary.reminded_count:
             msg += f" | {summary.reminded_count} son başvuru hatırlatması"
+        if summary.followup_count:
+            msg += f" | {summary.followup_count} takip duyurusu!"
         if errors:
             msg += f" | Uyarı ({len(errors)} kaynak): {errors[0][:80]}"
         self.status_lbl.setText(msg)
         self.refresh_stats()
+        self.refresh_followup_banner()
         self.refresh_jobs_table()
 
     def start_reanalyze_all(self) -> None:
@@ -1127,11 +1311,59 @@ class MainWindow(QMainWindow):
 
     def _on_profile_saved(self, profile: UserProfile, trigger_reanalyze: bool) -> None:
         self.db.save_profile(profile)
+        if profile.full_name.strip():
+            self.db.rename_profile(self.db.get_active_profile_id(), profile.full_name.strip())
+        self._sync_profiles_ui()
         self.onboarding_bar.setVisible(not profile.is_configured())
         self.status_lbl.setText("Profil kaydedildi.")
         if trigger_reanalyze:
-            self.tabs.setCurrentIndex(0)
+            self.tabs.setCurrentWidget(self.jobs_tab)
             self.start_reanalyze_all()
+
+    def _on_profile_switched(self, profile_id: str) -> None:
+        prof = self.db.switch_profile(profile_id)
+        self.profile_widget.load_profile(prof)
+        self._sync_profiles_ui()
+        self.onboarding_bar.setVisible(not prof.is_configured())
+        self.status_lbl.setText(
+            "Aktif profil değiştirildi. İlanları bu profile göre taramak için 'Tümünü Analiz Et' butonuna tıklayabilirsin."
+        )
+
+    def _on_profile_created(self, name: str) -> None:
+        _pid, prof = self.db.create_profile(name, UserProfile(full_name=name), activate=True)
+        self.profile_widget.load_profile(prof)
+        self._sync_profiles_ui()
+        self.onboarding_bar.setVisible(not prof.is_configured())
+        self.status_lbl.setText(f"Yeni profil oluşturuldu ve aktifleştirildi: {name}")
+
+    def _on_profile_deleted(self, profile_id: str) -> None:
+        if self.db.delete_profile(profile_id):
+            prof = self.db.get_profile()
+            self.profile_widget.load_profile(prof)
+            self._sync_profiles_ui()
+            self.onboarding_bar.setVisible(not prof.is_configured())
+            self.status_lbl.setText("Profil silindi.")
+
+    def _on_toggle_mobile_server(self, start: bool) -> None:
+        if start:
+            settings = self.settings_widget.build_settings()
+            self.db.save_settings(settings)
+            try:
+                url = self._mobile_server.start(
+                    self.db,
+                    host=settings.api_host or "0.0.0.0",
+                    port=int(settings.api_port or 8765),
+                    token=settings.api_token or "",
+                )
+                self.settings_widget.set_mobile_server_state(True, url=url)
+                self.status_lbl.setText(f"Mobil Web (PWA) sunucusu başlatıldı: {url}")
+            except Exception as exc:
+                self.settings_widget.set_mobile_server_state(False, error=str(exc))
+                self.status_lbl.setText(f"Mobil sunucu başlatılamadı: {exc}")
+        else:
+            self._mobile_server.stop()
+            self.settings_widget.set_mobile_server_state(False)
+            self.status_lbl.setText("Mobil Web (PWA) sunucusu durduruldu.")
 
     def _on_settings_saved(self, settings: AppSettings) -> None:
         self.db.save_settings(settings)
@@ -1358,6 +1590,7 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def _stop_workers(self) -> None:
+        self._mobile_server.stop()
         for timer in (self._startup_update_timer, self._periodic_update_timer, self._restart_timer):
             if timer.isActive():
                 timer.stop()

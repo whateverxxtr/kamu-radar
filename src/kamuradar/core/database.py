@@ -7,10 +7,12 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import Any
+import uuid
 
 from kamuradar.core.models import (
     AppSettings,
     EligibilityAnalysis,
+    FollowupAlert,
     JobPosting,
     JobWithAnalysis,
     UserProfile,
@@ -25,6 +27,17 @@ from kamuradar.core.text_utils import (
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+_ANALYSIS_SELECT_COLS = """
+    a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
+    a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
+    a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
+    a.checks_json, a.evidence_quote,
+    a.extracted_deadline, a.extracted_kpss,
+    a.interview_status, a.quota_count, a.application_channel, a.salary_or_contract,
+    a.model_used, a.analyzed_at, a.raw_response
+"""
 
 
 SCHEMA_SQL = """
@@ -86,6 +99,10 @@ CREATE TABLE IF NOT EXISTS analyses (
     evidence_quote TEXT NOT NULL DEFAULT '',
     extracted_deadline TEXT NOT NULL DEFAULT '',
     extracted_kpss TEXT NOT NULL DEFAULT '',
+    interview_status TEXT NOT NULL DEFAULT '',
+    quota_count TEXT NOT NULL DEFAULT '',
+    application_channel TEXT NOT NULL DEFAULT '',
+    salary_or_contract TEXT NOT NULL DEFAULT '',
     model_used TEXT NOT NULL DEFAULT '',
     analyzed_at TEXT NOT NULL DEFAULT '',
     raw_response TEXT NOT NULL DEFAULT '',
@@ -93,6 +110,23 @@ CREATE TABLE IF NOT EXISTS analyses (
 );
 
 CREATE INDEX IF NOT EXISTS idx_analyses_verdict_score ON analyses(verdict, score DESC);
+
+CREATE TABLE IF NOT EXISTS followup_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL,
+    alert_type TEXT NOT NULL DEFAULT 'guncelleme',
+    title TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    detected_at TEXT NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0,
+    notified_at TEXT,
+    UNIQUE(job_id, url),
+    FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_followup_alerts_job ON followup_alerts(job_id);
+CREATE INDEX IF NOT EXISTS idx_followup_alerts_seen ON followup_alerts(seen);
 
 CREATE TABLE IF NOT EXISTS scan_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,6 +155,10 @@ _ANALYSIS_MIGRATIONS = (
     ("osym_codes_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("checks_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("evidence_quote", "TEXT NOT NULL DEFAULT ''"),
+    ("interview_status", "TEXT NOT NULL DEFAULT ''"),
+    ("quota_count", "TEXT NOT NULL DEFAULT ''"),
+    ("application_channel", "TEXT NOT NULL DEFAULT ''"),
+    ("salary_or_contract", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -201,7 +239,37 @@ class Database:
                 ("migration_v042_sbb_and_ollama", '{"done": true}', utc_now_iso()),
             )
 
-    # --- KV: Profile & Settings ---
+        # One-time v0.5.0 migration: enable the 2 newly added official portals for existing users
+        mig_v050 = conn.execute(
+            "SELECT 1 FROM kv_store WHERE key = 'migration_v050_new_sources'"
+        ).fetchone()
+        if mig_v050 is None:
+            settings_row = conn.execute(
+                "SELECT value_json FROM kv_store WHERE key = 'app_settings'"
+            ).fetchone()
+            if settings_row:
+                try:
+                    sdata = json.loads(settings_row["value_json"])
+                    sources = list(sdata.get("enabled_sources") or [])
+                    changed = False
+                    for new_src in ("yerel_yonetimler", "adalet_pgm"):
+                        if new_src not in sources:
+                            sources.append(new_src)
+                            changed = True
+                    if changed:
+                        sdata["enabled_sources"] = sources
+                        conn.execute(
+                            "UPDATE kv_store SET value_json = ?, updated_at = ? WHERE key = 'app_settings'",
+                            (json.dumps(sdata, ensure_ascii=False), utc_now_iso()),
+                        )
+                except Exception:
+                    pass
+            conn.execute(
+                "INSERT OR REPLACE INTO kv_store(key, value_json, updated_at) VALUES (?, ?, ?)",
+                ("migration_v050_new_sources", '{"done": true}', utc_now_iso()),
+            )
+
+    # --- KV: Profile(s) & Settings ---
 
     def _get_kv(self, key: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -229,11 +297,115 @@ class Database:
                 (key, json.dumps(value, ensure_ascii=False), now),
             )
 
+    def _ensure_profiles_store(self) -> dict[str, Any]:
+        store = self._get_kv("profiles_store")
+        if isinstance(store, dict) and isinstance(store.get("profiles"), dict) and store["profiles"]:
+            active_id = store.get("active_id")
+            if active_id not in store["profiles"]:
+                store["active_id"] = next(iter(store["profiles"]))
+                self._set_kv("profiles_store", store)
+            return store
+
+        current = UserProfile.from_dict(self._get_kv("user_profile"))
+        default_name = current.full_name.strip() or "Ana Profil"
+        store = {
+            "active_id": "default",
+            "profiles": {
+                "default": {
+                    "name": default_name,
+                    "profile": current.to_dict(),
+                }
+            },
+        }
+        self._set_kv("profiles_store", store)
+        return store
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        store = self._ensure_profiles_store()
+        active_id = store["active_id"]
+        result: list[dict[str, Any]] = []
+        for pid, entry in store["profiles"].items():
+            if not isinstance(entry, dict):
+                continue
+            result.append(
+                {
+                    "id": pid,
+                    "name": str(entry.get("name") or pid),
+                    "active": pid == active_id,
+                }
+            )
+        return result
+
+    def get_active_profile_id(self) -> str:
+        return str(self._ensure_profiles_store()["active_id"])
+
     def get_profile(self) -> UserProfile:
         return UserProfile.from_dict(self._get_kv("user_profile"))
 
     def save_profile(self, profile: UserProfile) -> None:
-        self._set_kv("user_profile", profile.to_dict())
+        data = profile.to_dict()
+        self._set_kv("user_profile", data)
+        store = self._ensure_profiles_store()
+        active_id = store["active_id"]
+        entry = store["profiles"].get(active_id) or {"name": "Ana Profil"}
+        entry["profile"] = data
+        store["profiles"][active_id] = entry
+        self._set_kv("profiles_store", store)
+
+    def switch_profile(self, profile_id: str) -> UserProfile:
+        store = self._ensure_profiles_store()
+        if profile_id not in store["profiles"]:
+            return self.get_profile()
+        store["active_id"] = profile_id
+        self._set_kv("profiles_store", store)
+        prof = UserProfile.from_dict(store["profiles"][profile_id].get("profile"))
+        self._set_kv("user_profile", prof.to_dict())
+        return prof
+
+    def create_profile(
+        self,
+        name: str,
+        profile: UserProfile | None = None,
+        *,
+        activate: bool = True,
+    ) -> tuple[str, UserProfile]:
+        store = self._ensure_profiles_store()
+        clean_name = (name or "").strip() or f"Profil {len(store['profiles']) + 1}"
+        pid = f"p_{uuid.uuid4().hex[:8]}"
+        prof = profile or UserProfile()
+        store["profiles"][pid] = {
+            "name": clean_name,
+            "profile": prof.to_dict(),
+        }
+        if activate:
+            store["active_id"] = pid
+            self._set_kv("user_profile", prof.to_dict())
+        self._set_kv("profiles_store", store)
+        return pid, prof
+
+    def rename_profile(self, profile_id: str, new_name: str) -> bool:
+        clean = (new_name or "").strip()
+        if not clean:
+            return False
+        store = self._ensure_profiles_store()
+        if profile_id not in store["profiles"]:
+            return False
+        store["profiles"][profile_id]["name"] = clean
+        self._set_kv("profiles_store", store)
+        return True
+
+    def delete_profile(self, profile_id: str) -> bool:
+        store = self._ensure_profiles_store()
+        if profile_id not in store["profiles"] or len(store["profiles"]) <= 1:
+            return False
+        del store["profiles"][profile_id]
+        if store["active_id"] == profile_id:
+            new_active = next(iter(store["profiles"]))
+            store["active_id"] = new_active
+            prof = UserProfile.from_dict(store["profiles"][new_active].get("profile"))
+            self._set_kv("user_profile", prof.to_dict())
+        self._set_kv("profiles_store", store)
+        return True
 
     def get_settings(self) -> AppSettings:
         return AppSettings.from_dict(self._get_kv("app_settings"))
@@ -359,13 +531,8 @@ class Database:
     def get_job(self, job_id: int) -> JobWithAnalysis | None:
         with self._connect() as conn:
             row = conn.execute(
-                """
-                SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
-                       a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
-                       a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
-                       a.checks_json, a.evidence_quote,
-                       a.extracted_deadline, a.extracted_kpss,
-                       a.model_used, a.analyzed_at, a.raw_response
+                f"""
+                SELECT j.*, {_ANALYSIS_SELECT_COLS}
                 FROM jobs j
                 LEFT JOIN analyses a ON a.job_id = j.id
                 WHERE j.id = ?
@@ -424,12 +591,7 @@ class Database:
 
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"""
-            SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
-                   a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
-                   a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
-                   a.checks_json, a.evidence_quote,
-                   a.extracted_deadline, a.extracted_kpss,
-                   a.model_used, a.analyzed_at, a.raw_response
+            SELECT j.*, {_ANALYSIS_SELECT_COLS}
             FROM jobs j
             LEFT JOIN analyses a ON a.job_id = j.id
             {where_sql}
@@ -496,8 +658,10 @@ class Database:
                     job_id, verdict, score, prefilter_score, prefilter_notes_json,
                     matched_positions_json, summary, reasons_for_json, reasons_against_json,
                     required_documents_json, osym_codes_json, checks_json, evidence_quote,
-                    extracted_deadline, extracted_kpss, model_used, analyzed_at, raw_response
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    extracted_deadline, extracted_kpss,
+                    interview_status, quota_count, application_channel, salary_or_contract,
+                    model_used, analyzed_at, raw_response
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     verdict = excluded.verdict,
                     score = excluded.score,
@@ -513,6 +677,10 @@ class Database:
                     evidence_quote = excluded.evidence_quote,
                     extracted_deadline = excluded.extracted_deadline,
                     extracted_kpss = excluded.extracted_kpss,
+                    interview_status = excluded.interview_status,
+                    quota_count = excluded.quota_count,
+                    application_channel = excluded.application_channel,
+                    salary_or_contract = excluded.salary_or_contract,
                     model_used = excluded.model_used,
                     analyzed_at = excluded.analyzed_at,
                     raw_response = excluded.raw_response
@@ -533,6 +701,10 @@ class Database:
                     analysis.evidence_quote,
                     analysis.extracted_deadline,
                     analysis.extracted_kpss,
+                    analysis.interview_status,
+                    analysis.quota_count,
+                    analysis.application_channel,
+                    analysis.salary_or_contract,
                     analysis.model_used,
                     now,
                     analysis.raw_response,
@@ -620,6 +792,109 @@ class Database:
                     (json.dumps(sorted(existing)), job_id),
                 )
 
+    # --- Follow-Up Alerts (Düzeltme, Ek Süre, Mülakat, Sonuç) ---
+
+    def add_followup_alert(
+        self,
+        *,
+        job_id: int,
+        alert_type: str,
+        title: str,
+        url: str,
+        source: str,
+    ) -> FollowupAlert | None:
+        """Insert a deduplicated follow-up alert for a tracked job. Returns FollowupAlert if newly created, else None."""
+        now = utc_now_iso()
+        clean_title = (title or "").strip()[:300]
+        clean_url = (url or "").strip()
+        if not clean_title:
+            return None
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO followup_alerts(
+                    job_id, alert_type, title, url, source, detected_at, seen
+                ) VALUES (?, ?, ?, ?, ?, ?, 0)
+                """,
+                (job_id, alert_type or "guncelleme", clean_title, clean_url, source or "", now),
+            )
+            if cur.rowcount == 0:
+                return None
+            return FollowupAlert(
+                id=int(cur.lastrowid),
+                job_id=job_id,
+                alert_type=alert_type or "guncelleme",
+                title=clean_title,
+                url=clean_url,
+                source=source or "",
+                detected_at=now,
+                seen=False,
+                notified_at=None,
+            )
+
+    def list_followup_alerts(
+        self,
+        *,
+        job_id: int | None = None,
+        unseen_only: bool = False,
+        limit: int = 100,
+    ) -> list[FollowupAlert]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if job_id is not None:
+            clauses.append("f.job_id = ?")
+            params.append(job_id)
+        if unseen_only:
+            clauses.append("f.seen = 0")
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"""
+            SELECT f.*, j.title AS job_title, j.institution AS job_institution
+            FROM followup_alerts f
+            JOIN jobs j ON j.id = f.job_id
+            {where_sql}
+            ORDER BY f.detected_at DESC, f.id DESC
+            LIMIT ?
+        """
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [
+                FollowupAlert(
+                    id=int(r["id"]),
+                    job_id=int(r["job_id"]),
+                    alert_type=r["alert_type"],
+                    title=r["title"],
+                    url=r["url"],
+                    source=r["source"],
+                    detected_at=r["detected_at"],
+                    seen=bool(r["seen"]),
+                    notified_at=r["notified_at"],
+                    job_title=r["job_title"] or "",
+                    job_institution=r["job_institution"] or "",
+                )
+                for r in rows
+            ]
+
+    def mark_followup_alerts_seen(self, alert_ids: list[int] | None = None) -> None:
+        with self._connect() as conn:
+            if alert_ids is None:
+                conn.execute("UPDATE followup_alerts SET seen = 1 WHERE seen = 0")
+            elif alert_ids:
+                conn.executemany(
+                    "UPDATE followup_alerts SET seen = 1 WHERE id = ?",
+                    [(aid,) for aid in alert_ids],
+                )
+
+    def mark_followup_alerts_notified(self, alert_ids: list[int]) -> None:
+        if not alert_ids:
+            return
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE followup_alerts SET notified_at = ? WHERE id = ?",
+                [(now, aid) for aid in alert_ids],
+            )
+
     def get_unnotified_eligible_jobs(
         self,
         verdicts: list[str] | None = None,
@@ -629,13 +904,8 @@ class Database:
     ) -> list[JobWithAnalysis]:
         # Strictly notify ONLY verified eligible ('uygun') active jobs
         today_iso = (today or date.today()).isoformat()
-        sql = """
-            SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
-                   a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
-                   a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
-                   a.checks_json, a.evidence_quote,
-                   a.extracted_deadline, a.extracted_kpss,
-                   a.model_used, a.analyzed_at, a.raw_response
+        sql = f"""
+            SELECT j.*, {_ANALYSIS_SELECT_COLS}
             FROM jobs j
             INNER JOIN analyses a ON a.job_id = j.id
             WHERE j.notified_at IS NULL
@@ -658,13 +928,8 @@ class Database:
         today_iso = ref.isoformat()
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                SELECT j.*, a.verdict, a.score, a.prefilter_score, a.prefilter_notes_json,
-                       a.matched_positions_json, a.summary AS a_summary, a.reasons_for_json,
-                       a.reasons_against_json, a.required_documents_json, a.osym_codes_json,
-                       a.checks_json, a.evidence_quote,
-                       a.extracted_deadline, a.extracted_kpss,
-                       a.model_used, a.analyzed_at, a.raw_response
+                f"""
+                SELECT j.*, {_ANALYSIS_SELECT_COLS}
                 FROM jobs j
                 LEFT JOIN analyses a ON a.job_id = j.id
                 WHERE j.deadline_iso != ''
@@ -738,6 +1003,9 @@ class Database:
             basvuruldu = conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE user_status = 'basvuruldu'"
             ).fetchone()[0]
+            unseen_followups = conn.execute(
+                "SELECT COUNT(*) FROM followup_alerts WHERE seen = 0"
+            ).fetchone()[0]
             return {
                 "total": int(total),
                 "uygun": int(uygun),
@@ -748,6 +1016,7 @@ class Database:
                 "yeni": int(yeni),
                 "favori": int(favori),
                 "basvuruldu": int(basvuruldu),
+                "unseen_followups": int(unseen_followups),
             }
 
     def record_scan_log(
@@ -850,6 +1119,10 @@ class Database:
                 osym_codes=json.loads(row["osym_codes_json"] or "[]"),
                 extracted_deadline=row["extracted_deadline"] or "",
                 extracted_kpss=row["extracted_kpss"] or "",
+                interview_status=row["interview_status"] or "",
+                quota_count=row["quota_count"] or "",
+                application_channel=row["application_channel"] or "",
+                salary_or_contract=row["salary_or_contract"] or "",
                 model_used=row["model_used"] or "",
                 analyzed_at=row["analyzed_at"] or "",
                 raw_response=row["raw_response"] or "",

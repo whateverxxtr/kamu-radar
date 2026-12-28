@@ -40,6 +40,7 @@ class SbbKamuIlanScraper(BaseScraper):
         settings: AppSettings,
         progress: ProgressCallback | None = None,
     ) -> list[JobPosting]:
+        self.reset_followup_notices()
         if progress:
             progress("SBB Kamu İlan Portalı taranıyor...")
 
@@ -200,8 +201,16 @@ class SbbKamuIlanScraper(BaseScraper):
                         title, date_range = self._split_trailing_date_range(raw_text)
                         institution, title = self._guess_institution(title)
 
-                    if not title or self._is_cancelled(title):
+                    if not title:
                         continue
+                    if self._is_cancelled(title) or "duzeltme" in tr_fold(title) or "ek sure" in tr_fold(title):
+                        self.record_followup_notice(
+                            title=title,
+                            url=full_url,
+                            institution=institution,
+                        )
+                        if self._is_cancelled(title):
+                            continue
 
                     app_start, deadline, deadline_iso = self._parse_range_dates(date_range, ref_date=pub_date)
                     ext_id = self._stable_external_id(institution, title, pub_iso, deadline_iso, full_url)

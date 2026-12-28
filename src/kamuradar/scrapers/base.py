@@ -62,6 +62,30 @@ class BaseScraper(ABC):
     homepage_url: str = ""
     description: str = ""
 
+    def __init__(self) -> None:
+        self.last_followup_notices: list[dict[str, str]] = []
+
+    def reset_followup_notices(self) -> None:
+        self.last_followup_notices = []
+
+    def record_followup_notice(
+        self,
+        *,
+        title: str,
+        url: str,
+        institution: str = "",
+        text: str = "",
+    ) -> None:
+        self.last_followup_notices.append(
+            {
+                "source": self.source_id,
+                "institution": institution,
+                "title": title,
+                "url": url,
+                "text": text,
+            }
+        )
+
     @abstractmethod
     def fetch(
         self,

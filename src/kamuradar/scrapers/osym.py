@@ -57,6 +57,7 @@ class OsymScraper(BaseScraper):
         settings: AppSettings,
         progress: ProgressCallback | None = None,
     ) -> list[JobPosting]:
+        self.reset_followup_notices()
         if progress:
             progress("ÖSYM KPSS tercih ve başvuru duyuruları kontrol ediliyor...")
 
@@ -135,6 +136,12 @@ class OsymScraper(BaseScraper):
 
             low = tr_lower(raw_txt)
             if any(skip in low for skip in _SKIP_TERMS):
+                if "sonuç" in low:
+                    self.record_followup_notice(
+                        title=raw_txt[:240],
+                        url=urljoin("https://www.osym.gov.tr/", href),
+                        institution="T.C. ÖSYM",
+                    )
                 continue
             if not any(act in low for act in _ACTIONABLE_TERMS):
                 continue

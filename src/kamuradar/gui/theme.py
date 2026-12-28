@@ -217,6 +217,43 @@ QFrame#statCard {
     padding: 4px 10px;
 }
 
+QFrame#card {
+    background-color: #161c2a;
+    border: 1px solid #242d40;
+    border-radius: 8px;
+}
+
+QCalendarWidget QWidget#qt_calendar_navigationbar {
+    background-color: #182030;
+    border-bottom: 1px solid #263044;
+    padding: 4px;
+}
+
+QCalendarWidget QToolButton {
+    color: #f1f5f9;
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-weight: 700;
+}
+
+QCalendarWidget QToolButton:hover {
+    background-color: #273549;
+}
+
+QCalendarWidget QAbstractItemView:enabled {
+    background-color: #101520;
+    color: #e2e8f0;
+    selection-background-color: #0284c7;
+    selection-color: #ffffff;
+    gridline-color: #1e293b;
+}
+
+QCalendarWidget QAbstractItemView:disabled {
+    color: #475569;
+}
+
 QSplitter::handle {
     background-color: #1f293d;
     width: 3px;

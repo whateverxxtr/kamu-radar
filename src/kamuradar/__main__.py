@@ -114,7 +114,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Toplam: {summary.total_fetched} aktif çekildi | {summary.total_new} yeni | "
             f"{summary.analyzed_count} analiz | {summary.eligible_count} uygun | "
-            f"{summary.notified_count} bildirim | {summary.reminded_count} son gün hatırlatması"
+            f"{summary.notified_count} bildirim | {summary.reminded_count} son gün hatırlatması | "
+            f"{summary.followup_count} takip duyurusu"
         )
         return 0
 
@@ -155,9 +156,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "serve":
+        from kamuradar.services.api_server import get_local_lan_ip
+
         server = build_api_server(db, host=args.host, port=args.port, token=args.token)
         addr, port = server.server_address
-        print(f"KamuRadar yerel REST API çalışıyor: http://{addr}:{port}/api/health", flush=True)
+        disp_host = get_local_lan_ip() if addr in ("0.0.0.0", "::", "") else addr
+        print(f"KamuRadar Mobil Web (PWA) : http://{disp_host}:{port}/", flush=True)
+        print(f"KamuRadar REST API        : http://{disp_host}:{port}/api/health", flush=True)
         print("Durdurmak için Ctrl+C.", flush=True)
         try:
             server.serve_forever()
@@ -178,7 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Aktif İlan : Toplam {stats['total']} | Başvurabilirsin {stats['uygun']} | "
             f"Metin Eksik {stats['kontrol_et']} | Uygun Değil {stats['uygun_degil']} | "
-            f"Favori {stats['favori']} (Süresi geçmiş gizli: {stats['expired']})"
+            f"Favori {stats['favori']} | Takip Uyarısı {stats.get('unseen_followups', 0)} "
+            f"(Süresi geçmiş gizli: {stats['expired']})"
         )
         print(f"Ollama     : {'AKTİF' if ok else 'KAPALI'} — {msg}")
         print(f"Türkçe OCR : {'HAZIR (tesseract+poppler)' if is_ocr_available() else 'Opsiyonel (tesseract tesseract-data-tur poppler kurulu değil)'}")
