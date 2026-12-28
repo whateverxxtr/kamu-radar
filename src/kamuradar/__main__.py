@@ -9,7 +9,7 @@ from kamuradar import __version__
 from kamuradar.analyzer.ollama_client import OllamaClient
 from kamuradar.core.database import Database
 from kamuradar.core.models import VERDICT_LABELS
-from kamuradar.core.text_utils import is_ocr_available
+from kamuradar.core.text_utils import get_ocr_diagnostics
 from kamuradar.services.api_server import build_api_server
 from kamuradar.services.exporter import export_jobs_to_csv, export_jobs_to_ics
 from kamuradar.services.scanner import ScanService
@@ -187,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
             f"(Süresi geçmiş gizli: {stats['expired']})"
         )
         print(f"Ollama     : {'AKTİF' if ok else 'KAPALI'} — {msg}")
-        print(f"Türkçe OCR : {'HAZIR (tesseract+poppler)' if is_ocr_available() else 'Opsiyonel (tesseract tesseract-data-tur poppler kurulu değil)'}")
+        print(f"Türkçe OCR : {get_ocr_diagnostics()['summary']}")
         if models:
             print(f"Modeller   : {', '.join(models)}")
         return 0

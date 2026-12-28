@@ -51,10 +51,11 @@ from kamuradar.core.models import (
     UserProfile,
 )
 from kamuradar.core.text_utils import days_until_deadline, parse_turkish_date
-from kamuradar.gui.catalog_dialogs import OsymCodesDialog
+from kamuradar.gui.catalog_dialogs import MergeCorrectionDialog, OsymCodesDialog
 from kamuradar.gui.compare_calendar_widget import CompareCalendarWidget
 from kamuradar.gui.icons import create_app_icon
 from kamuradar.gui.profile_widget import ProfileWidget
+from kamuradar.gui.searchable_text_panel import SearchableTextPanel
 from kamuradar.gui.settings_widget import SettingsWidget
 from kamuradar.gui.theme import DARK_STYLESHEET, VERDICT_COLORS
 from kamuradar.gui.tray import TrayController
@@ -62,12 +63,14 @@ from kamuradar.gui.workers import (
     JobChatWorker,
     ReanalyzeAllWorker,
     ReanalyzeJobWorker,
+    RefetchOcrWorker,
     ScanWorker,
     UpdateApplyWorker,
     UpdateCheckWorker,
 )
 from kamuradar.scrapers.registry import get_all_scrapers
 from kamuradar.services.api_server import EmbeddedApiServerManager
+from kamuradar.services.correction_merger import is_correction_announcement
 from kamuradar.services.exporter import export_jobs_to_csv, export_jobs_to_ics
 from kamuradar.services.updater import UpdateApplyResult, UpdateCheckResult, relaunch_app
 
@@ -102,6 +105,7 @@ class MainWindow(QMainWindow):
 
         self._scan_worker: ScanWorker | None = None
         self._reanalyze_job_worker: ReanalyzeJobWorker | None = None
+        self._refetch_ocr_worker: RefetchOcrWorker | None = None
         self._reanalyze_all_worker: ReanalyzeAllWorker | None = None
         self._chat_worker: JobChatWorker | None = None
         self._update_check_worker: UpdateCheckWorker | None = None
@@ -452,12 +456,26 @@ class MainWindow(QMainWindow):
         self.reanalyze_one_btn = QPushButton("Ollama Analiz")
         self.reanalyze_one_btn.clicked.connect(self._reanalyze_selected)
 
-        for b in (self.open_url_btn, self.fav_btn, self.applied_btn, self.hide_btn, self.reanalyze_one_btn):
+        self.merge_btn = QPushButton("Birleştir")
+        self.merge_btn.setToolTip(
+            "Bu düzeltme / ek süre ilanını geçmiş veya aktif asıl ilanla birleştir"
+        )
+        self.merge_btn.clicked.connect(self._open_merge_correction_dialog)
+
+        for b in (
+            self.open_url_btn,
+            self.fav_btn,
+            self.applied_btn,
+            self.hide_btn,
+            self.reanalyze_one_btn,
+            self.merge_btn,
+        ):
             b.setEnabled(False)
             act_row.addWidget(b)
         detail_lay.addLayout(act_row)
 
         self.detail_tabs = QTabWidget()
+        self.detail_tabs.setStyleSheet("QTabBar::tab { padding: 7px 12px; }")
 
         self.report_browser = QTextBrowser()
         self.report_browser.setOpenExternalLinks(True)
@@ -468,7 +486,7 @@ class MainWindow(QMainWindow):
             "7 şart kontrol tablosunu, ÖSYM kodlarını ve evrak listesini görebilirsin.</p>"
             "</div>"
         )
-        self.detail_tabs.addTab(self.report_browser, "AI Karar Raporu")
+        self.detail_tabs.addTab(self.report_browser, "Karar Raporu")
 
         self.tracking_tab = self._build_tracking_tab()
         self.detail_tabs.addTab(self.tracking_tab, "Evrak && Takip")
@@ -476,10 +494,10 @@ class MainWindow(QMainWindow):
         self.chat_tab = self._build_chat_tab()
         self.detail_tabs.addTab(self.chat_tab, "İlana Sor (AI)")
 
-        self.raw_text_view = QPlainTextEdit()
-        self.raw_text_view.setReadOnly(True)
-        self.raw_text_view.setPlaceholderText("Seçili ilanın tam metni / PDF / OCR içeriği burada görünür.")
-        self.detail_tabs.addTab(self.raw_text_view, "Tam Metin / PDF")
+        self.raw_text_panel = SearchableTextPanel()
+        self.raw_text_panel.refetch_ocr_requested.connect(self._refetch_selected_ocr)
+        self.raw_text_view = self.raw_text_panel.text_edit
+        self.detail_tabs.addTab(self.raw_text_panel, "Tam Metin / PDF")
 
         detail_lay.addWidget(self.detail_tabs, 1)
 
@@ -601,6 +619,11 @@ class MainWindow(QMainWindow):
         refresh_act.setShortcut(QKeySequence("F5"))
         refresh_act.triggered.connect(self.start_scan)
         self.addAction(refresh_act)
+
+        find_act = QAction("Metinde Ara", self)
+        find_act.setShortcut(QKeySequence.StandardKey.Find)
+        find_act.triggered.connect(self._handle_ctrl_f)
+        self.addAction(find_act)
 
     def _setup_tray(self) -> None:
         self.tray = TrayController(self)
@@ -858,15 +881,29 @@ class MainWindow(QMainWindow):
             self.applied_btn,
             self.hide_btn,
             self.reanalyze_one_btn,
+            self.merge_btn,
             self.save_tracking_btn,
             self.chat_send_btn,
         ):
             b.setEnabled(enabled)
+        if not enabled:
+            self.raw_text_panel.set_document("", can_refetch=False)
 
     def _render_job_detail(self, item: JobWithAnalysis) -> None:
         self._set_detail_buttons_enabled(True)
         job = item.job
         ana = item.analysis
+
+        is_corr = is_correction_announcement(job.title, job.raw_text)
+        if is_corr:
+            self.merge_btn.setText("Düzeltmeyi Birleştir")
+            self.merge_btn.setStyleSheet(
+                "QPushButton { background-color: #92400e; border: 1px solid #f59e0b; color: #fef3c7; font-weight: 700; }"
+                "QPushButton:hover { background-color: #b45309; }"
+            )
+        else:
+            self.merge_btn.setText("Birleştir")
+            self.merge_btn.setStyleSheet("")
 
         v_code = ana.verdict if ana else "bekliyor"
         v_label = VERDICT_LABELS.get(v_code, v_code)
@@ -888,7 +925,8 @@ class MainWindow(QMainWindow):
 
         banner_icon = "✓" if v_code == "uygun" else ("✕" if v_code == "uygun_degil" else "•")
 
-        # 4 Summary Badge Pills (Mülakat, Kontenjan, Başvuru Kanalı, Kadro Tipi)
+        # 4 Summary Badge Pills (+ Merged Correction Badge if revisions exist)
+        revisions = list((job.metadata or {}).get("revisions") or [])
         badge_cells: list[str] = []
         if ana and ana.interview_status == "yok":
             badge_cells.append(
@@ -915,11 +953,52 @@ class MainWindow(QMainWindow):
                 f"<span style='background-color:#172554; color:#93c5fd; padding:3px 9px; "
                 f"font-size:11px; font-weight:700;'>{esc(ana.application_channel)}</span>"
             )
+        if revisions:
+            badge_cells.append(
+                f"<span style='background-color:#4c1d95; color:#ede9fe; padding:3px 9px; "
+                f"font-size:11px; font-weight:700;'>✎ {len(revisions)} Düzeltme</span>"
+            )
         badges_html = (
             f"<div style='margin:6px 0 10px 0; line-height:2.1;'>{' &nbsp; '.join(badge_cells)}</div>"
             if badge_cells
             else ""
         )
+
+        # Merged correction / amendment timeline box
+        revisions_html = ""
+        if revisions:
+            rev_rows = []
+            for rev in revisions:
+                r_type = FOLLOWUP_ALERT_LABELS.get(str(rev.get("type") or "duzeltme"), "Düzeltme")
+                r_date = str(rev.get("published_at") or (rev.get("merged_at") or "")[:10])
+                r_title = str(rev.get("title") or "Düzeltme İlanı")
+                r_url = str(rev.get("url") or "")
+                old_dl = str(rev.get("old_deadline") or "")
+                new_dl = str(rev.get("new_deadline") or "")
+                dl_note = ""
+                if new_dl:
+                    dl_note = (
+                        f" <span style='color:#6ee7b7; font-weight:700;'>"
+                        f"(Son başvuru: {esc(old_dl or 'Yok')} → {esc(new_dl)})</span>"
+                    )
+                link_part = (
+                    f"<a href='{esc(r_url)}' style='color:#ddd6fe;'>{esc(r_title)}</a>"
+                    if r_url
+                    else esc(r_title)
+                )
+                rev_rows.append(
+                    f"<div style='margin:4px 0; font-size:12px;'>"
+                    f"<b style='color:#c4b5fd;'>[{esc(r_type)}]</b> "
+                    f"<span style='color:#94a3b8;'>{esc(r_date)}</span> — {link_part}{dl_note}</div>"
+                )
+            revisions_html = (
+                "<div style='background:#1e1633; border:1px solid #6d28d9; border-radius:8px; "
+                "padding:8px 11px; margin:8px 0 10px 0;'>"
+                "<div style='font-size:12px; color:#c4b5fd; font-weight:700; margin-bottom:4px;'>"
+                "BİRLEŞTİRİLEN DÜZELTME / EK SÜRE İLANLARI (Tam Metin sekmesinde birleştirildi)</div>"
+                + "".join(rev_rows)
+                + "</div>"
+            )
 
         # 7-gate checks table
         checks_html = ""
@@ -990,6 +1069,7 @@ class MainWindow(QMainWindow):
             <div style="font-size:12px; color:#38bdf8; font-weight:700; text-transform:uppercase;">{esc(job.institution or src_name)}</div>
             <h2 style="margin:4px 0 6px 0; color:#f8fafc; font-size:16px;">{esc(job.title)}</h2>
             {badges_html}
+            {revisions_html}
 
             <table style="width:100%; border-collapse:collapse; margin-bottom:10px; font-size:12px; color:#cbd5e1;">
                 <tr>
@@ -1030,7 +1110,12 @@ class MainWindow(QMainWindow):
         </div>
         """
         self.report_browser.setHtml(report_html)
-        self.raw_text_view.setPlainText(job.raw_text or job.summary or "")
+        self.raw_text_panel.set_document(
+            job.raw_text or job.summary or "",
+            pdf_count=len(job.pdf_urls or []),
+            revision_count=len(revisions),
+            can_refetch=bool(job.pdf_urls or job.url),
+        )
 
         st_idx = self.stage_combo.findData(job.application_stage)
         if st_idx >= 0:
@@ -1251,6 +1336,7 @@ class MainWindow(QMainWindow):
         self.scan_btn.setEnabled(not busy)
         self.reanalyze_all_btn.setEnabled(not busy)
         self.reanalyze_one_btn.setEnabled(not busy and self._selected_job_id is not None)
+        self.raw_text_panel.refetch_ocr_btn.setEnabled(not busy and self._selected_job_id is not None)
         self.progress_bar.setVisible(busy)
         if message:
             self.status_lbl.setText(message)
@@ -1273,6 +1359,8 @@ class MainWindow(QMainWindow):
             f"({summary.total_new} yeni), {summary.analyzed_count} analiz, "
             f"{summary.eligible_count} uygun."
         )
+        if summary.merged_corrections:
+            msg += f" | {summary.merged_corrections} düzeltme ilanı birleştirildi"
         if summary.reminded_count:
             msg += f" | {summary.reminded_count} son başvuru hatırlatması"
         if summary.followup_count:
@@ -1317,6 +1405,55 @@ class MainWindow(QMainWindow):
         self._set_busy(False, f"İlan #{job_id} analizi güncellendi.")
         self.refresh_stats()
         self.refresh_jobs_table()
+
+    def _handle_ctrl_f(self) -> None:
+        """Context-aware Ctrl+F: search inside extracted full text when a job is selected."""
+        if self.tabs.currentWidget() is self.jobs_tab:
+            if self._selected_job_id is not None and self.raw_text_view.toPlainText().strip():
+                self.detail_tabs.setCurrentWidget(self.raw_text_panel)
+                self.raw_text_panel.open_find_bar()
+                return
+            self.search_edit.setFocus()
+            self.search_edit.selectAll()
+
+    def _refetch_selected_ocr(self) -> None:
+        if self._selected_job_id is None:
+            return
+        if self._refetch_ocr_worker and self._refetch_ocr_worker.isRunning():
+            return
+        self._set_busy(True, "PDF ve görseller yeniden indirilip OCR ile okunuyor...")
+        self._refetch_ocr_worker = RefetchOcrWorker(str(self.db.db_path), self._selected_job_id)
+        self._refetch_ocr_worker.progress_changed.connect(self.status_lbl.setText)
+        self._refetch_ocr_worker.finished_refetch.connect(self._on_refetch_ocr_finished)
+        self._refetch_ocr_worker.failed.connect(self._on_worker_failed)
+        self._refetch_ocr_worker.start()
+
+    def _on_refetch_ocr_finished(self, job_id: int, ok: bool, message: str, _analysis) -> None:
+        self._set_busy(False, message or f"İlan #{job_id} PDF/OCR yenilendi.")
+        self.refresh_stats()
+        self.refresh_jobs_table()
+        if not ok and message:
+            QMessageBox.information(self, "PDF / OCR Yenileme", message)
+
+    def _open_merge_correction_dialog(self) -> None:
+        if self._selected_job_id is None:
+            return
+        item = self.db.get_job(self._selected_job_id)
+        if not item:
+            return
+        dlg = MergeCorrectionDialog(self.db, item.job, parent=self)
+        if dlg.exec() == MergeCorrectionDialog.DialogCode.Accepted:
+            self.refresh_stats()
+            self.refresh_followup_banner()
+            if dlg.merged_target_id is not None:
+                self._selected_job_id = dlg.merged_target_id
+                self.refresh_jobs_table()
+                self._jump_to_job(dlg.merged_target_id)
+                self._reanalyze_selected()
+            else:
+                self.refresh_jobs_table()
+            if dlg.result_message:
+                self.status_lbl.setText(dlg.result_message)
 
     def _on_worker_failed(self, err: str) -> None:
         self._set_busy(False, f"Hata: {err}")
@@ -1630,6 +1767,7 @@ class MainWindow(QMainWindow):
         workers = [
             self._scan_worker,
             self._reanalyze_job_worker,
+            self._refetch_ocr_worker,
             self._reanalyze_all_worker,
             self._chat_worker,
             self._update_check_worker,

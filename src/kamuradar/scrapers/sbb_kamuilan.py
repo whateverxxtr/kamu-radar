@@ -15,6 +15,7 @@ from kamuradar.core.text_utils import (
     classify_job_category,
     clean_whitespace,
     extract_deadline_hint,
+    extract_text_from_image_bytes,
     extract_text_from_pdf_bytes,
     is_deadline_active,
     normalize_deadline_iso,
@@ -373,10 +374,19 @@ class SbbKamuIlanScraper(BaseScraper):
         *,
         enable_ocr: bool = True,
     ) -> dict:
-        """Handle both direct raw PDF responses (official SBB behavior!) and HTML detail wrappers."""
-        is_pdf = raw_bytes.startswith(b"%PDF") or "application/pdf" in (content_type or "").lower()
+        """Handle direct raw PDF responses, direct image responses, and HTML detail wrappers."""
+        ct_l = (content_type or "").lower()
+        is_pdf = raw_bytes.startswith(b"%PDF") or "application/pdf" in ct_l
         if is_pdf:
             extracted = extract_text_from_pdf_bytes(raw_bytes, max_pages=30, enable_ocr=enable_ocr)
+            return {"text": clean_whitespace(extracted), "pdf_urls": [base_url]}
+        is_image = (
+            ct_l.startswith("image/")
+            or raw_bytes.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n"))
+            or (raw_bytes.startswith(b"RIFF") and b"WEBP" in raw_bytes[:16])
+        )
+        if is_image and enable_ocr:
+            extracted = extract_text_from_image_bytes(raw_bytes)
             return {"text": clean_whitespace(extracted), "pdf_urls": [base_url]}
         return self._parse_detail_page(client, html_text, base_url, enable_ocr=enable_ocr)
 
@@ -385,6 +395,7 @@ class SbbKamuIlanScraper(BaseScraper):
     ) -> dict:
         soup = BeautifulSoup(html_text, "lxml")
         pdf_urls: list[str] = []
+        img_urls: list[str] = []
         for tag in soup.find_all(["a", "iframe", "embed", "object"]):
             href = tag.get("href") or tag.get("src") or tag.get("data") or ""
             low = href.lower()
@@ -392,6 +403,21 @@ class SbbKamuIlanScraper(BaseScraper):
                 pdf_url = urljoin(base_url, href.strip())
                 if pdf_url != base_url and pdf_url not in pdf_urls:
                     pdf_urls.append(pdf_url)
+            elif any(low.endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")):
+                img_url = urljoin(base_url, href.strip())
+                if img_url not in img_urls:
+                    img_urls.append(img_url)
+
+        for img_tag in soup.find_all("img", src=True):
+            src = (img_tag.get("src") or "").strip()
+            low_s = src.lower()
+            if not src or src.startswith("data:") or any(
+                skip in low_s for skip in ("logo", "icon", "favicon", "banner", "flag", "sprite", "svg")
+            ):
+                continue
+            full_img = urljoin(base_url, src)
+            if full_img not in img_urls:
+                img_urls.append(full_img)
 
         for noise in soup(["script", "style", "nav", "header", "footer"]):
             noise.decompose()
@@ -409,18 +435,36 @@ class SbbKamuIlanScraper(BaseScraper):
         for pdf_url in pdf_urls[:3]:
             try:
                 r = client.get(pdf_url, headers={"Referer": base_url})
-                if r.status_code == 200 and (
-                    r.content.startswith(b"%PDF")
-                    or "application/pdf" in (r.headers.get("content-type") or "").lower()
-                ):
+                ct = (r.headers.get("content-type") or "").lower()
+                if r.status_code == 200 and (r.content.startswith(b"%PDF") or "application/pdf" in ct):
                     verified_pdfs.append(pdf_url)
                     extracted = extract_text_from_pdf_bytes(
                         r.content, max_pages=30, enable_ocr=enable_ocr
                     )
                     if extracted:
                         pdf_texts.append(extracted)
+                elif r.status_code == 200 and enable_ocr and ct.startswith("image/"):
+                    extracted = extract_text_from_image_bytes(r.content)
+                    if extracted:
+                        pdf_texts.append(extracted)
             except Exception:
                 continue
 
         combined = "\n\n".join(p for p in [page_text, *pdf_texts] if p)
+
+        # If HTML + PDF still yielded very little text, OCR content images embedded on the page
+        if len(combined) < 350 and enable_ocr and img_urls:
+            img_texts: list[str] = []
+            for img_url in img_urls[:3]:
+                try:
+                    ir = client.get(img_url, headers={"Referer": base_url}, timeout=15.0)
+                    if ir.status_code == 200 and len(ir.content) >= 8192:
+                        txt = extract_text_from_image_bytes(ir.content)
+                        if txt:
+                            img_texts.append(txt)
+                except Exception:
+                    continue
+            if img_texts:
+                combined = "\n\n".join(p for p in [combined, *img_texts] if p)
+
         return {"text": clean_whitespace(combined), "pdf_urls": verified_pdfs}

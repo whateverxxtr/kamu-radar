@@ -2,8 +2,11 @@
 
 **KamuRadar**, Türkiye'deki resmi kamu personel alım portallarını (memur, 4/B sözleşmeli, sürekli/geçici işçi, akademik personel) periyodik olarak tarayan, yerel **Ollama** yapay zeka modeli ile senin profiline uygunluğunu inceleyen ve uygun ilan çıktığında **Linux masaüstü bildirimi** gönderen açık kaynaklı bir Qt6 (`PySide6`) masaüstü uygulamasıdır.
 
-## Özellikler (v0.6.0)
+## Özellikler (v0.7.0)
 
+- **Fotoğraf / Taranmış PDF & Görsel İlanlar İçin Sayfa Bazlı OCR + Ollama Vision Yedeği:** Sadece ilk sayfası metin olup kalan sayfaları fotoğraf tablo olan karma PDF'lerde her sayfa ayrı ayrı taranır (`pdftoppm -gray -r 240`, Ghostscript veya `poppler` kurulu olmasa bile `pypdf` gömülü resim çıkarımı + `tesseract -l tur+eng` + yerel Ollama Vision yedeği). Mevcut `Metin Eksik` ilanlar için **`PDF / OCR Tekrar Oku`** butonuyla tek tıkla yeniden çekip analiz et.
+- **Tam Metin / PDF İçinde `Ctrl+F` Arama:** Çekilen ilan veya 30 sayfalık PDF metninde `Ctrl+F` ile Türkçe karakter uyumlu (`muhendis` → `MÜHENDİSLİĞİ`) anlık arama yap, tüm eşleşmeleri renkli vurgula ve `Enter` / `Shift+Enter` (`F3`) ile eşleşmeler arasında atla.
+- **Düzeltme / Ek Süre İlanlarını Geçmiş ve Aktif İlanlarla Birleştirme:** Düzeltme, zeyilname veya süre uzatımı ilanları tarama sırasında eşleşen geçmiş veya aktif asıl ilanla otomatik birleştirilir (son başvuru uzatıldıysa geçmiş ilan otomatik canlanır ve birleşik metin yeniden analiz edilir). Ayrıca **`Birleştir`** butonuyla dilediğin düzeltmeyi geçmiş/aktif herhangi bir ilanla manuel de birleştirebilirsin.
 - **Türkiye Mezuniyet Bölümleri Kataloğu & Listeden Seçerek Ekleme (510 Bölüm):** `Profilim` sekmesinde tüm Lise, Ön Lisans (MYO) ve Lisans bölümlerinden aranabilir açılır liste veya çoklu seçim penceresi (`Tüm Bölümler...`) ile seçip ekle; seçtiğin bölümlere karşılık gelen ÖSYM KPSS nitelik kodları canlı olarak önizlenir.
 - **Kapsamlı ÖSYM KPSS Nitelik Kodu Sözlüğü (182 Resmi Kod):** Hem `Kamu İlanları` hem `Profilim` sekmesinden açılan sözlükte ister kod (`4531`, `3249`, `4001`, `6225`), ister bölüm/şart adıyla ara; tek tıkla kodu kopyala, ilanlarda filtrele veya bölümü profiline ekle.
 - **12 Resmi Kamu Kaynağı (Hepsi Dahil):**

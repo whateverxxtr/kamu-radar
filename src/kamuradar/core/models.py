@@ -279,3 +279,4 @@ class ScanSummary:
     notified_count: int = 0
     reminded_count: int = 0
     followup_count: int = 0
+    merged_corrections: int = 0

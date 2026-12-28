@@ -14,7 +14,7 @@ from kamuradar.core.models import (
 )
 
 
-from kamuradar.core.text_utils import extract_job_badges_heuristic
+from kamuradar.core.text_utils import extract_job_badges_heuristic, get_ocr_diagnostics
 
 
 class EligibilityEngine:
@@ -91,8 +91,21 @@ class EligibilityEngine:
                 analyzed_at=now,
             )
 
-        # 2. Announcement lacks detail text (e.g. RSS title only) -> NEVER pretend it's eligible!
+        # 2. Announcement lacks detail text (e.g. RSS title or photographed PDF) -> NEVER pretend it's eligible!
         if pre.insufficient_text:
+            ocr_diag = get_ocr_diagnostics()
+            extra_reasons = list(pre.blocking_reasons)
+            if job.pdf_urls or ".pdf" in (job.url or "").lower():
+                if not ocr_diag.get("tesseract"):
+                    extra_reasons.append(
+                        f"Bu ilan fotoğraf/taranmış PDF olabilir. OCR durumu: {ocr_diag['summary']}. "
+                        "Kurduktan sonra 'Tam Metin / PDF' sekmesinden 'PDF / OCR Tekrar Oku' butonuna basın."
+                    )
+                else:
+                    extra_reasons.append(
+                        "Bu ilan fotoğraf/taranmış PDF olabilir; 'Tam Metin / PDF' sekmesindeki "
+                        "'PDF / OCR Tekrar Oku' butonuyla yeniden okuyabilirsiniz."
+                    )
             return EligibilityAnalysis(
                 job_id=job.id,
                 verdict="kontrol_et",
@@ -101,9 +114,12 @@ class EligibilityEngine:
                 prefilter_notes=pre.notes,
                 matched_positions=[],
                 checks={},
-                summary="İlanın detay metni siteden tam çekilemediği için kesin karar verilemedi; resmi bağlantıdan kontrol edin.",
+                summary=(
+                    "İlanın detay metni siteden tam çekilemediği (veya fotoğraf/taranmış PDF olduğu) için "
+                    "kesin karar verilemedi; 'PDF / OCR Tekrar Oku'yu deneyin veya resmi bağlantıdan kontrol edin."
+                ),
                 reasons_for=pre.reasons_for,
-                reasons_against=pre.blocking_reasons,
+                reasons_against=extra_reasons,
                 required_documents=pre.required_documents,
                 osym_codes=pre.osym_codes,
                 extracted_deadline=pre.extracted_deadline,

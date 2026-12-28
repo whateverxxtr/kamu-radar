@@ -461,7 +461,8 @@ class Database:
 
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT id, content_hash, raw_text FROM jobs WHERE source = ? AND external_id = ?",
+                "SELECT id, content_hash, raw_text, metadata_json, pdf_urls_json, deadline, deadline_iso "
+                "FROM jobs WHERE source = ? AND external_id = ?",
                 (job.source, job.external_id),
             ).fetchone()
 
@@ -500,9 +501,46 @@ class Database:
 
             job_id = int(existing["id"])
             old_hash = existing["content_hash"]
-            old_raw_len = len(existing["raw_text"] or "")
-            new_raw_len = len(job.raw_text or "")
-            best_raw = job.raw_text if new_raw_len >= old_raw_len or old_raw_len == 0 else existing["raw_text"]
+            old_raw = existing["raw_text"] or ""
+            old_raw_len = len(old_raw)
+            new_raw = job.raw_text or ""
+            new_raw_len = len(new_raw)
+
+            try:
+                old_meta = json.loads(existing["metadata_json"] or "{}")
+                if not isinstance(old_meta, dict):
+                    old_meta = {}
+            except Exception:
+                old_meta = {}
+            merged_meta = {**old_meta, **(job.metadata or {})}
+            if old_meta.get("revisions"):
+                merged_meta["revisions"] = old_meta["revisions"]
+
+            try:
+                old_pdfs = json.loads(existing["pdf_urls_json"] or "[]")
+                if not isinstance(old_pdfs, list):
+                    old_pdfs = []
+            except Exception:
+                old_pdfs = []
+            merged_pdfs = list(dict.fromkeys([*old_pdfs, *(job.pdf_urls or [])]))
+
+            # Never overwrite an announcement that already has merged correction blocks
+            has_merged_revisions = bool(old_meta.get("revisions")) or (
+                "DÜZELTME / GÜNCELLEME İLANI" in old_raw
+            )
+            if has_merged_revisions:
+                best_raw = old_raw
+            else:
+                best_raw = new_raw if new_raw_len >= old_raw_len or old_raw_len == 0 else old_raw
+
+            # Never regress a later extended deadline saved by a merged correction
+            old_dl_iso = existing["deadline_iso"] or ""
+            effective_dl = job.deadline
+            effective_dl_iso = deadline_iso
+            if has_merged_revisions and old_dl_iso and (not deadline_iso or old_dl_iso > deadline_iso):
+                effective_dl = existing["deadline"] or job.deadline
+                effective_dl_iso = old_dl_iso
+
             changed = (old_hash != content_hash) and (new_raw_len > 0)
             conn.execute(
                 """
@@ -536,16 +574,16 @@ class Database:
                     job.published_at,
                     job.application_start,
                     job.application_start,
-                    job.deadline,
-                    job.deadline,
-                    deadline_iso,
-                    deadline_iso,
+                    effective_dl,
+                    effective_dl,
+                    effective_dl_iso,
+                    effective_dl_iso,
                     job.summary,
                     job.summary,
                     best_raw,
-                    json.dumps(job.pdf_urls, ensure_ascii=False),
-                    json.dumps(job.pdf_urls, ensure_ascii=False),
-                    json.dumps(job.metadata, ensure_ascii=False),
+                    json.dumps(merged_pdfs, ensure_ascii=False),
+                    json.dumps(merged_pdfs, ensure_ascii=False),
+                    json.dumps(merged_meta, ensure_ascii=False),
                     content_hash,
                     now,
                     job_id,
@@ -557,6 +595,87 @@ class Database:
                     (job_id,),
                 )
             return job_id, False, changed
+
+    def update_job_content(
+        self,
+        job_id: int,
+        *,
+        raw_text: str | None = None,
+        summary: str | None = None,
+        pdf_urls: list[str] | None = None,
+        deadline: str | None = None,
+        deadline_iso: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        user_status: str | None = None,
+        user_notes: str | None = None,
+        reset_analysis: bool = True,
+    ) -> bool:
+        """Update job text/PDFs/deadline/metadata in-place (used by OCR refetch & correction merge)."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                return False
+
+            new_raw = row["raw_text"] if raw_text is None else raw_text
+            new_summary = row["summary"] if summary is None else summary
+            new_pdfs = (
+                row["pdf_urls_json"]
+                if pdf_urls is None
+                else json.dumps(list(dict.fromkeys(pdf_urls)), ensure_ascii=False)
+            )
+            new_dl = row["deadline"] if deadline is None else deadline
+            new_dl_iso = row["deadline_iso"] if deadline_iso is None else deadline_iso
+            new_meta = (
+                row["metadata_json"]
+                if metadata is None
+                else json.dumps(metadata, ensure_ascii=False)
+            )
+            new_status = row["user_status"] if user_status is None else user_status
+            new_notes = row["user_notes"] if user_notes is None else user_notes
+            new_hash = compute_content_hash([row["title"], new_dl_iso or new_dl, (new_raw or "")[:4000]])
+
+            conn.execute(
+                """
+                UPDATE jobs SET
+                    raw_text = ?,
+                    summary = ?,
+                    pdf_urls_json = ?,
+                    deadline = ?,
+                    deadline_iso = ?,
+                    metadata_json = ?,
+                    user_status = ?,
+                    user_notes = ?,
+                    content_hash = ?,
+                    last_seen_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_raw,
+                    new_summary,
+                    new_pdfs,
+                    new_dl,
+                    new_dl_iso,
+                    new_meta,
+                    new_status,
+                    new_notes,
+                    new_hash,
+                    now,
+                    job_id,
+                ),
+            )
+            if reset_analysis:
+                conn.execute(
+                    "UPDATE analyses SET verdict = 'bekliyor' WHERE job_id = ?",
+                    (job_id,),
+                )
+            return True
+
+    def delete_job(self, job_id: int) -> bool:
+        """Delete a job row (e.g. a standalone correction announcement after folding into its original job)."""
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            return cur.rowcount > 0
 
     def get_job(self, job_id: int) -> JobWithAnalysis | None:
         with self._connect() as conn:

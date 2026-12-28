@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 from kamuradar import __version__
 from kamuradar.analyzer.ollama_client import RECOMMENDED_MODELS, pick_best_ollama_model
 from kamuradar.core.models import AppSettings
-from kamuradar.core.text_utils import is_ocr_available
+from kamuradar.core.text_utils import get_ocr_diagnostics
 from kamuradar.gui.workers import OllamaCheckWorker
 from kamuradar.scrapers.registry import get_all_scrapers
 from kamuradar.services.notifier import DesktopNotifier
@@ -137,13 +137,10 @@ class SettingsWidget(QWidget):
         self.hide_expired_cb.setChecked(True)
         src_layout.addWidget(self.hide_expired_cb)
 
-        ocr_ok = is_ocr_available()
-        ocr_note = (
-            "Hazır (tesseract + poppler kurulu)"
-            if ocr_ok
-            else "Opsiyonel — kurmak için: sudo pacman -S tesseract tesseract-data-tur poppler"
+        ocr_diag = get_ocr_diagnostics()
+        self.ocr_cb = QCheckBox(
+            f"Taranmış/fotoğraf PDF ve görsel ilanlar için otomatik Türkçe OCR + Ollama Vision kullan ({ocr_diag['summary']})"
         )
-        self.ocr_cb = QCheckBox(f"Taranmış (görsel) PDF ilanlar için otomatik Türkçe OCR kullan ({ocr_note})")
         self.ocr_cb.setChecked(True)
         src_layout.addWidget(self.ocr_cb)
 

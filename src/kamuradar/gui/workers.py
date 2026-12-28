@@ -64,6 +64,29 @@ class ReanalyzeJobWorker(QThread):
             self.failed.emit(str(exc))
 
 
+class RefetchOcrWorker(QThread):
+    progress_changed = Signal(str)
+    finished_refetch = Signal(int, bool, str, object)  # job_id, ok, message, analysis
+    failed = Signal(str)
+
+    def __init__(self, db_path: str, job_id: int) -> None:
+        super().__init__()
+        self.db_path = db_path
+        self.job_id = job_id
+
+    def run(self) -> None:
+        try:
+            db = Database(self.db_path)
+            service = ScanService(db)
+            ok, msg, analysis = service.refetch_job_text(
+                self.job_id,
+                progress=self.progress_changed.emit,
+            )
+            self.finished_refetch.emit(self.job_id, ok, msg, analysis)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class ReanalyzeAllWorker(QThread):
     progress_changed = Signal(str)
     finished_all = Signal(int, int)

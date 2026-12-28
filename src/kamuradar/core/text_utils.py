@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import date, datetime
 import hashlib
 import io
@@ -10,7 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Iterable
+from typing import Any, Iterable
 
 from pypdf import PdfReader
 
@@ -93,81 +94,392 @@ def compute_content_hash(parts: Iterable[str]) -> str:
     return h.hexdigest()[:24]
 
 
-def is_ocr_available() -> bool:
-    """Return True when both pdftoppm (poppler) and tesseract are available."""
-    return bool(shutil.which("pdftoppm") and shutil.which("tesseract"))
+# --- OCR Engine (Per-Page Hybrid PDF + Embedded Images + Direct Image + Optional Ollama Vision) ---
+
+_OCR_RUNTIME: dict[str, Any] = {
+    "ollama_url": "",
+    "ollama_model": "",
+    "use_ollama_vision": False,
+}
+_VISION_UNSUPPORTED_MODELS: set[tuple[str, str]] = set()
+_TESSERACT_LANG_CACHE: str | None = None
 
 
-def ocr_pdf_bytes(pdf_bytes: bytes, max_pages: int = 8) -> str:
-    """Run Turkish OCR (pdftoppm + tesseract -l tur) on scanned image PDFs."""
-    pdftoppm = shutil.which("pdftoppm")
+def configure_ocr_runtime(
+    *,
+    ollama_url: str = "",
+    ollama_model: str = "",
+    use_ollama_vision: bool = False,
+) -> None:
+    """Configure optional local Ollama vision OCR fallback shared across scrapers."""
+    _OCR_RUNTIME["ollama_url"] = (ollama_url or "").strip()
+    _OCR_RUNTIME["ollama_model"] = (ollama_model or "").strip()
+    _OCR_RUNTIME["use_ollama_vision"] = bool(use_ollama_vision and ollama_url and ollama_model)
+
+
+def _detect_tesseract_lang() -> str:
+    global _TESSERACT_LANG_CACHE
+    if _TESSERACT_LANG_CACHE is not None:
+        return _TESSERACT_LANG_CACHE
     tesseract = shutil.which("tesseract")
-    if not (pdftoppm and tesseract and pdf_bytes):
+    if not tesseract:
+        return ""
+    try:
+        res = subprocess.run(
+            [tesseract, "--list-langs"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        langs = {ln.strip() for ln in res.stdout.splitlines() if ln.strip()}
+        if "tur" in langs and "eng" in langs:
+            _TESSERACT_LANG_CACHE = "tur+eng"
+        elif "tur" in langs:
+            _TESSERACT_LANG_CACHE = "tur"
+        elif "eng" in langs:
+            _TESSERACT_LANG_CACHE = "eng"
+        else:
+            _TESSERACT_LANG_CACHE = "tur"
+    except Exception:
+        _TESSERACT_LANG_CACHE = "tur"
+    return _TESSERACT_LANG_CACHE
+
+
+def get_ocr_diagnostics() -> dict[str, Any]:
+    """Return detailed local OCR readiness diagnostics."""
+    has_tess = bool(shutil.which("tesseract"))
+    has_pdftoppm = bool(shutil.which("pdftoppm"))
+    has_gs = bool(shutil.which("gs"))
+    lang = _detect_tesseract_lang() if has_tess else ""
+    has_tur = "tur" in lang
+    vision_on = bool(_OCR_RUNTIME.get("use_ollama_vision"))
+    if has_tess and has_pdftoppm and has_tur:
+        summary = "Hazır (tesseract-tur + poppler + gömülü PDF resim OCR)"
+    elif has_tess and has_tur:
+        summary = "Kısmi hazır (tesseract-tur + pypdf resim çıkarımı; poppler önerilir)"
+    elif has_tess:
+        summary = "Kısmi (tesseract var ama tesseract-data-tur eksik)"
+    elif vision_on:
+        summary = "Tesseract yok — yalnızca Ollama Vision yedeği etkin"
+    else:
+        summary = "Kurulu değil — sudo pacman -S tesseract tesseract-data-tur poppler"
+    return {
+        "tesseract": has_tess,
+        "pdftoppm": has_pdftoppm,
+        "gs": has_gs,
+        "tur_lang": has_tur,
+        "ollama_vision": vision_on,
+        "ready": bool(has_tess or vision_on),
+        "summary": summary,
+    }
+
+
+def is_ocr_available() -> bool:
+    """Return True when Tesseract (with poppler, gs, or pypdf page.images) or Ollama Vision OCR is available."""
+    return bool(shutil.which("tesseract") or _OCR_RUNTIME.get("use_ollama_vision"))
+
+
+def _detect_image_ext(image_bytes: bytes, fallback: str = ".png") -> str:
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if image_bytes.startswith(b"RIFF") and b"WEBP" in image_bytes[:16]:
+        return ".webp"
+    if image_bytes.startswith((b"II*\x00", b"MM\x00*")):
+        return ".tif"
+    if image_bytes.startswith(b"BM"):
+        return ".bmp"
+    return fallback
+
+
+def _run_tesseract_on_file(img_path: Path, lang_arg: str) -> str:
+    tesseract = shutil.which("tesseract")
+    if not tesseract:
+        return ""
+    best = ""
+    # PSM 3 (fully automatic layout, handles multi-column & bordered tables) -> fallback PSM 6 (block)
+    for psm in ("3", "6"):
+        try:
+            res = subprocess.run(
+                [tesseract, str(img_path), "stdout", "-l", lang_arg, "--psm", psm],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=30,
+            )
+            if res.returncode == 0 and res.stdout:
+                cleaned = clean_whitespace(res.stdout)
+                if len(cleaned) > len(best):
+                    best = cleaned
+                if len(best) >= 120:
+                    break
+        except Exception:
+            continue
+    return best
+
+
+def _ocr_image_with_ollama(
+    image_bytes: bytes,
+    *,
+    ollama_url: str = "",
+    ollama_model: str = "",
+) -> str:
+    """Optional local Ollama vision fallback for photographed/skewed announcement pages."""
+    url = (ollama_url or _OCR_RUNTIME.get("ollama_url") or "").strip().rstrip("/")
+    model = (ollama_model or _OCR_RUNTIME.get("ollama_model") or "").strip()
+    if not (url and model and image_bytes):
+        return ""
+    if not ollama_url and not _OCR_RUNTIME.get("use_ollama_vision"):
+        return ""
+    if (url, model) in _VISION_UNSUPPORTED_MODELS:
         return ""
 
     try:
-        with tempfile.TemporaryDirectory(prefix="kamuradar_ocr_") as td:
-            td_path = Path(td)
-            pdf_file = td_path / "doc.pdf"
-            pdf_file.write_bytes(pdf_bytes)
-            img_prefix = td_path / "page"
+        import httpx
 
-            subprocess.run(
-                [
-                    pdftoppm,
-                    "-png",
-                    "-r",
-                    "200",
-                    "-f",
-                    "1",
-                    "-l",
-                    str(max_pages),
-                    str(pdf_file),
-                    str(img_prefix),
-                ],
-                check=False,
-                timeout=35,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-
-            images = sorted(td_path.glob("page-*.png"))
-            if not images:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        prompt = (
+            "Bu Türkiye kamu personeli alım ilanı görselindeki TÜM Türkçe metni eksiksiz aktar. "
+            "Tablo satırlarını, pozisyon/unvan adlarını, mezuniyet bölümlerini, KPSS puan türlerini, "
+            "ÖSYM nitelik kodlarını, yaş/dil şartlarını ve son başvuru tarihlerini atlama. "
+            "Yorum ekleme, sadece görseldeki metni düz metin olarak yaz."
+        )
+        payload = {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+            "options": {"temperature": 0.0, "num_predict": 2048},
+        }
+        with httpx.Client(timeout=httpx.Timeout(45.0, connect=4.0)) as client:
+            resp = client.post(f"{url}/api/chat", json=payload)
+            if resp.status_code == 400:
+                body_l = (resp.text or "").lower()
+                if "think" in body_l:
+                    payload.pop("think", None)
+                    resp = client.post(f"{url}/api/chat", json=payload)
+                if resp.status_code == 400:
+                    _VISION_UNSUPPORTED_MODELS.add((url, model))
+                    return ""
+            if resp.status_code != 200:
                 return ""
-
-            # Check available tesseract languages once
-            lang_arg = "tur+eng"
-            try:
-                lang_res = subprocess.run(
-                    [tesseract, "--list-langs"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                langs = set(lang_res.stdout.splitlines())
-                if "tur" in langs and "eng" in langs:
-                    lang_arg = "tur+eng"
-                elif "tur" in langs:
-                    lang_arg = "tur"
-                else:
-                    lang_arg = "eng"
-            except Exception:
-                lang_arg = "tur"
-
-            chunks: list[str] = []
-            for img in images[:max_pages]:
-                res = subprocess.run(
-                    [tesseract, str(img), "stdout", "-l", lang_arg, "--psm", "6"],
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=25,
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    chunks.append(res.stdout)
-            return clean_whitespace("\n\n".join(chunks))
+            data = resp.json()
+            msg = data.get("message") or {}
+            content = str(msg.get("content") or "").strip()
+            return clean_whitespace(content)
     except Exception:
         return ""
+
+
+def extract_text_from_image_bytes(
+    image_bytes: bytes,
+    *,
+    ext: str = "",
+    enable_ollama_vision: bool = True,
+    ollama_url: str = "",
+    ollama_model: str = "",
+) -> str:
+    """Extract Turkish text from a single image (JPEG/PNG/WEBP/TIFF) using Tesseract + optional Ollama vision."""
+    if not image_bytes or len(image_bytes) < 64:
+        return ""
+    resolved_ext = ext or _detect_image_ext(image_bytes)
+    best = ""
+    if shutil.which("tesseract"):
+        lang_arg = _detect_tesseract_lang() or "tur"
+        try:
+            with tempfile.TemporaryDirectory(prefix="kamuradar_imgocr_") as td:
+                img_path = Path(td) / f"img{resolved_ext}"
+                img_path.write_bytes(image_bytes)
+                best = _run_tesseract_on_file(img_path, lang_arg)
+        except Exception:
+            best = ""
+
+    if len(best) < 80 and enable_ollama_vision:
+        vis = _ocr_image_with_ollama(
+            image_bytes,
+            ollama_url=ollama_url,
+            ollama_model=ollama_model,
+        )
+        if len(vis) > len(best):
+            best = vis
+    return best
+
+
+def _extract_embedded_images_from_page(page: Any) -> list[tuple[bytes, str]]:
+    """Extract raw image bytes directly from a pypdf page (works even without poppler/pdftoppm!)."""
+    out: list[tuple[bytes, str]] = []
+    try:
+        imgs = getattr(page, "images", None)
+        if not imgs:
+            return out
+        for img in list(imgs)[:6]:
+            data = getattr(img, "data", None)
+            if isinstance(data, (bytes, bytearray)) and len(data) >= 1024:
+                name = str(getattr(img, "name", "") or "")
+                suffix = Path(name).suffix.lower() if name else ""
+                if suffix not in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp"):
+                    suffix = _detect_image_ext(bytes(data))
+                out.append((bytes(data), suffix))
+    except Exception:
+        pass
+    return out
+
+
+def _render_pdf_pages_to_images(
+    pdf_bytes: bytes,
+    page_numbers: list[int],
+    *,
+    reader: PdfReader | None = None,
+) -> dict[int, list[tuple[bytes, str]]]:
+    """Render specific 1-indexed PDF pages to PNG/image bytes using pdftoppm -> gs -> pypdf page.images."""
+    result: dict[int, list[tuple[bytes, str]]] = {}
+    if not pdf_bytes or not page_numbers:
+        return result
+
+    unique_pages = sorted({p for p in page_numbers if p >= 1})
+    pdftoppm = shutil.which("pdftoppm")
+    gs = shutil.which("gs")
+
+    if pdftoppm or gs:
+        try:
+            with tempfile.TemporaryDirectory(prefix="kamuradar_pdfrender_") as td:
+                td_path = Path(td)
+                pdf_file = td_path / "doc.pdf"
+                pdf_file.write_bytes(pdf_bytes)
+
+                for p_num in unique_pages:
+                    rendered: list[Path] = []
+                    if pdftoppm:
+                        prefix = td_path / f"p{p_num}"
+                        # 240 DPI grayscale gives crisp contrast on photographed paper/tables
+                        subprocess.run(
+                            [
+                                pdftoppm,
+                                "-png",
+                                "-gray",
+                                "-r",
+                                "240",
+                                "-f",
+                                str(p_num),
+                                "-l",
+                                str(p_num),
+                                str(pdf_file),
+                                str(prefix),
+                            ],
+                            check=False,
+                            timeout=20,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        rendered = sorted(td_path.glob(f"p{p_num}-*.png"))
+                        if not rendered:
+                            # Fallback without -gray for older poppler builds
+                            subprocess.run(
+                                [
+                                    pdftoppm,
+                                    "-png",
+                                    "-r",
+                                    "220",
+                                    "-f",
+                                    str(p_num),
+                                    "-l",
+                                    str(p_num),
+                                    str(pdf_file),
+                                    str(prefix),
+                                ],
+                                check=False,
+                                timeout=20,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            rendered = sorted(td_path.glob(f"p{p_num}-*.png"))
+
+                    if not rendered and gs:
+                        out_png = td_path / f"gs_{p_num}.png"
+                        subprocess.run(
+                            [
+                                gs,
+                                "-q",
+                                "-dNOPAUSE",
+                                "-dBATCH",
+                                "-sDEVICE=pnggray",
+                                "-r220",
+                                f"-dFirstPage={p_num}",
+                                f"-dLastPage={p_num}",
+                                f"-sOutputFile={out_png}",
+                                str(pdf_file),
+                            ],
+                            check=False,
+                            timeout=25,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        if out_png.exists() and out_png.stat().st_size > 100:
+                            rendered = [out_png]
+
+                    if rendered:
+                        result[p_num] = [(img.read_bytes(), ".png") for img in rendered[:2]]
+        except Exception:
+            pass
+
+    # Fallback: extract embedded JPEG/PNG images directly from pypdf for any pages not rendered above
+    missing_pages = [p for p in unique_pages if p not in result]
+    if missing_pages:
+        try:
+            pdf_reader = reader or PdfReader(io.BytesIO(pdf_bytes))
+            total = len(pdf_reader.pages)
+            for p_num in missing_pages:
+                if 1 <= p_num <= total:
+                    emb = _extract_embedded_images_from_page(pdf_reader.pages[p_num - 1])
+                    if emb:
+                        result[p_num] = emb
+        except Exception:
+            pass
+
+    return result
+
+
+def ocr_pdf_bytes(
+    pdf_bytes: bytes,
+    max_pages: int = 15,
+    *,
+    page_numbers: list[int] | None = None,
+    ollama_url: str = "",
+    ollama_model: str = "",
+) -> str:
+    """Run Turkish OCR on scanned/photographed PDF pages (pdftoppm/gs/pypdf-images + tesseract + optional Ollama vision)."""
+    if not pdf_bytes:
+        return ""
+    if not (is_ocr_available() or (ollama_url and ollama_model)):
+        return ""
+
+    target_pages = page_numbers if page_numbers is not None else list(range(1, max_pages + 1))
+    target_pages = target_pages[:max_pages]
+    page_imgs = _render_pdf_pages_to_images(pdf_bytes, target_pages)
+    if not page_imgs:
+        return ""
+
+    chunks: list[str] = []
+    vision_used = 0
+    for p_num in sorted(page_imgs.keys()):
+        page_parts: list[str] = []
+        for img_bytes, ext in page_imgs[p_num]:
+            allow_vis = vision_used < 4
+            txt = extract_text_from_image_bytes(
+                img_bytes,
+                ext=ext,
+                enable_ollama_vision=allow_vis,
+                ollama_url=ollama_url,
+                ollama_model=ollama_model,
+            )
+            if not shutil.which("tesseract") and txt:
+                vision_used += 1
+            if txt:
+                page_parts.append(txt)
+        if page_parts:
+            chunks.append("\n".join(page_parts))
+    return clean_whitespace("\n\n".join(chunks))
 
 
 def extract_text_from_pdf_bytes(
@@ -175,29 +487,80 @@ def extract_text_from_pdf_bytes(
     max_pages: int = 40,
     *,
     enable_ocr: bool = True,
+    max_ocr_pages: int = 15,
+    ollama_url: str = "",
+    ollama_model: str = "",
 ) -> str:
-    """Extract readable text from PDF bytes using pypdf, with automatic Turkish OCR fallback."""
+    """Extract text from PDF bytes page-by-page, running selective OCR on photographed/scanned pages."""
     if not pdf_bytes:
         return ""
-    chunks: list[str] = []
+
+    reader: PdfReader | None = None
+    page_texts: dict[int, str] = {}
+    sparse_pages: list[int] = []
+    parse_failed = False
+
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
-        for page in reader.pages[:max_pages]:
+        total_pages = min(len(reader.pages), max_pages)
+        for idx in range(total_pages):
+            p_num = idx + 1
+            page = reader.pages[idx]
             try:
-                page_text = page.extract_text() or ""
+                raw_page = page.extract_text() or ""
             except Exception:
-                page_text = ""
-            if page_text.strip():
-                chunks.append(page_text)
-    except Exception:
-        chunks = []
+                raw_page = ""
+            cleaned = clean_whitespace(raw_page)
+            page_texts[p_num] = cleaned
 
-    extracted = clean_whitespace("\n\n".join(chunks))
-    if len(extracted) < 350 and enable_ocr and is_ocr_available():
-        ocr_text = ocr_pdf_bytes(pdf_bytes, max_pages=min(max_pages, 10))
-        if len(ocr_text) > len(extracted):
-            return ocr_text
-    return extracted
+            # Detect scanned / photo / hybrid image-table pages individually!
+            needs_ocr = len(cleaned) < 150
+            if not needs_ocr and len(cleaned) < 350:
+                try:
+                    if getattr(page, "images", None) and len(list(page.images)) > 0:
+                        needs_ocr = True
+                except Exception:
+                    pass
+            if needs_ocr:
+                sparse_pages.append(p_num)
+    except Exception:
+        parse_failed = True
+        sparse_pages = list(range(1, min(max_pages, max_ocr_pages) + 1))
+
+    can_ocr = enable_ocr and bool(is_ocr_available() or (ollama_url and ollama_model))
+    if sparse_pages and can_ocr:
+        ocr_targets = sparse_pages[:max_ocr_pages]
+        page_imgs = _render_pdf_pages_to_images(pdf_bytes, ocr_targets, reader=reader)
+        vision_calls = 0
+        for p_num in sorted(page_imgs.keys()):
+            ocr_parts: list[str] = []
+            for img_bytes, ext in page_imgs[p_num]:
+                allow_vis = vision_calls < 4
+                txt = extract_text_from_image_bytes(
+                    img_bytes,
+                    ext=ext,
+                    enable_ollama_vision=allow_vis,
+                    ollama_url=ollama_url,
+                    ollama_model=ollama_model,
+                )
+                if not shutil.which("tesseract") and txt:
+                    vision_calls += 1
+                if txt:
+                    ocr_parts.append(txt)
+            ocr_joined = clean_whitespace("\n".join(ocr_parts))
+            native = page_texts.get(p_num, "")
+            if ocr_joined:
+                if not native or len(ocr_joined) > len(native) + 40:
+                    # Keep short unique header line if native had something not repeated in OCR
+                    if native and len(native) >= 25 and tr_fold(native[:40]) not in tr_fold(ocr_joined):
+                        page_texts[p_num] = clean_whitespace(f"{native}\n{ocr_joined}")
+                    else:
+                        page_texts[p_num] = ocr_joined
+
+    if parse_failed and not page_texts:
+        return ""
+    ordered = [page_texts[p] for p in sorted(page_texts.keys()) if page_texts.get(p)]
+    return clean_whitespace("\n\n".join(ordered))
 
 
 # --- Turkish Date & Deadline Parsing ---
