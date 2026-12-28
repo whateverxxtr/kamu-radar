@@ -35,6 +35,9 @@ GITHUB_TARBALL_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/archive/refs/
 _VERSION_RE = re.compile(r'__version__\s*=\s*["\']([^"\']+)["\']')
 ProgressCallback = Callable[[str], None]
 
+_LAST_COMMIT_ETAG: str = ""
+_LAST_COMMIT_DATA: dict[str, Any] | None = None
+
 
 @dataclass
 class UpdateCheckResult:
@@ -174,7 +177,9 @@ def _git_ls_remote_head(timeout: float = 10.0) -> str:
 
 
 def check_for_updates(timeout: float = 10.0) -> UpdateCheckResult:
-    """Check GitHub main branch for a newer semantic version or newer commit."""
+    """Check GitHub main branch for a newer semantic version or newer commit (ETag cached)."""
+    global _LAST_COMMIT_ETAG, _LAST_COMMIT_DATA
+
     meta = get_installed_meta()
     cur_ver = __version__
     cur_commit = str(meta.get("commit") or "").strip()
@@ -202,17 +207,29 @@ def check_for_updates(timeout: float = 10.0) -> UpdateCheckResult:
             except Exception:
                 pass
 
-            # 2. Fetch latest commit metadata from GitHub REST API
-            r_commit = client.get(GITHUB_COMMIT_API)
-            if r_commit.status_code == 200:
-                data = r_commit.json()
-                remote_commit = str(data.get("sha") or "").strip()
-                c_obj = data.get("commit") or {}
-                raw_msg = str(c_obj.get("message") or "").strip()
-                commit_msg = raw_msg.splitlines()[0].strip() if raw_msg else ""
-                committer = c_obj.get("committer") or c_obj.get("author") or {}
-                commit_date = str(committer.get("date") or "")[:10]
-                release_url = str(data.get("html_url") or GITHUB_REPO_URL)
+            # 2. Fetch latest commit metadata using conditional ETag (304 costs 0 GitHub quota!)
+            commit_headers: dict[str, str] = {}
+            if _LAST_COMMIT_ETAG and _LAST_COMMIT_DATA is not None:
+                commit_headers["If-None-Match"] = _LAST_COMMIT_ETAG
+
+            r_commit = (
+                client.get(GITHUB_COMMIT_API, headers=commit_headers)
+                if commit_headers
+                else client.get(GITHUB_COMMIT_API)
+            )
+            data: dict[str, Any] | None = None
+            if r_commit.status_code == 304 and _LAST_COMMIT_DATA is not None:
+                data = _LAST_COMMIT_DATA
+            elif r_commit.status_code == 200:
+                parsed = r_commit.json()
+                if isinstance(parsed, dict):
+                    data = parsed
+                    _LAST_COMMIT_DATA = parsed
+                    etag = ""
+                    if hasattr(r_commit, "headers") and r_commit.headers:
+                        etag = str(r_commit.headers.get("etag") or r_commit.headers.get("ETag") or "")
+                    if etag:
+                        _LAST_COMMIT_ETAG = etag
             elif r_commit.status_code == 403:
                 # Rate-limited: fall back to git ls-remote
                 remote_commit = _git_ls_remote_head(timeout=timeout)
@@ -224,6 +241,15 @@ def check_for_updates(timeout: float = 10.0) -> UpdateCheckResult:
                         current_commit=cur_commit,
                         error=f"GitHub erişim hatası (HTTP {r_commit.status_code}).",
                     )
+
+            if data is not None:
+                remote_commit = str(data.get("sha") or "").strip()
+                c_obj = data.get("commit") or {}
+                raw_msg = str(c_obj.get("message") or "").strip()
+                commit_msg = raw_msg.splitlines()[0].strip() if raw_msg else ""
+                committer = c_obj.get("committer") or c_obj.get("author") or {}
+                commit_date = str(committer.get("date") or "")[:10]
+                release_url = str(data.get("html_url") or GITHUB_REPO_URL)
     except Exception as exc:
         return UpdateCheckResult(
             current_version=cur_ver,

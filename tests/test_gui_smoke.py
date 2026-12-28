@@ -118,13 +118,14 @@ def test_main_window_renders_binary_table_checklist_and_profile(tmp_path: Path) 
     assert built.kpss_scores["KPSSP3"] == 85.0
     assert built.eligible_for_disabled_quota is True
 
-    # Verify update banner shows when update is available and hides when up to date
-    from kamuradar.services.updater import UpdateCheckResult
+    # Verify header update button & banner show when update is available and auto-restart schedules cleanly
+    from kamuradar.services.updater import UpdateApplyResult, UpdateCheckResult
 
     assert win.update_bar.isHidden() is True
+    assert win.header_update_btn.isHidden() is True
     win._on_update_checked(
         UpdateCheckResult(
-            current_version="0.4.0",
+            current_version="0.4.1",
             remote_version="0.5.0",
             remote_commit="abcdef123456",
             commit_message="v0.5.0: Yeni özellik",
@@ -132,7 +133,23 @@ def test_main_window_renders_binary_table_checklist_and_profile(tmp_path: Path) 
         )
     )
     assert win.update_bar.isHidden() is False
+    assert win.header_update_btn.isHidden() is False
+    assert "Güncelleme Var" in win.header_update_btn.text()
     assert "v0.5.0" in win.update_bar_lbl.text()
+
+    win._on_update_applied(
+        UpdateApplyResult(
+            ok=True,
+            old_version="0.4.1",
+            new_version="0.5.0",
+            new_commit="abcdef123456",
+            message="KamuRadar v0.5.0 kuruldu!",
+            restart_required=True,
+        )
+    )
+    assert win._restart_timer.isActive() is True
+    assert "Yeniden başlatılıyor" in win.header_update_btn.text()
+
     assert win.settings_widget.auto_update_cb.isChecked() is True
     win.settings_widget.auto_update_cb.setChecked(False)
     assert win.settings_widget.build_settings().auto_check_updates is False

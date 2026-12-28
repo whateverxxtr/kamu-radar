@@ -20,15 +20,17 @@ def test_parse_version_ordering() -> None:
 
 def test_check_for_updates_detects_new_version_and_same_version_dev_commit(monkeypatch) -> None:
     class FakeResp:
-        def __init__(self, status_code: int, text: str = "", json_data=None) -> None:
+        def __init__(self, status_code: int, text: str = "", json_data=None, headers=None) -> None:
             self.status_code = status_code
             self.text = text
             self._json = json_data or {}
+            self.headers = headers or {}
 
         def json(self):
             return self._json
 
-    # Case 1: Same semantic version, newer commit on main -> update_available=True
+    seen_if_none_match: list[str] = []
+
     class FakeClientSameVer:
         def __init__(self, **_kwargs) -> None:
             pass
@@ -39,9 +41,12 @@ def test_check_for_updates_detects_new_version_and_same_version_dev_commit(monke
         def __exit__(self, *_args):
             return False
 
-        def get(self, url: str):
+        def get(self, url: str, headers=None):
             if "raw.githubusercontent.com" in url:
-                return FakeResp(200, '__version__ = "0.4.0"\n')
+                return FakeResp(200, '__version__ = "0.4.1"\n')
+            if headers and headers.get("If-None-Match") == '"etag-v1"':
+                seen_if_none_match.append(headers["If-None-Match"])
+                return FakeResp(304)
             return FakeResp(
                 200,
                 json_data={
@@ -52,13 +57,16 @@ def test_check_for_updates_detects_new_version_and_same_version_dev_commit(monke
                         "committer": {"date": "2026-12-28T16:00:00Z"},
                     },
                 },
+                headers={"ETag": '"etag-v1"'},
             )
 
-    monkeypatch.setattr(updater, "__version__", "0.4.0")
+    monkeypatch.setattr(updater, "_LAST_COMMIT_ETAG", "")
+    monkeypatch.setattr(updater, "_LAST_COMMIT_DATA", None)
+    monkeypatch.setattr(updater, "__version__", "0.4.1")
     monkeypatch.setattr(
         updater,
         "get_installed_meta",
-        lambda: {"version": "0.4.0", "commit": "aaaaaaa111111111111111111111111111111111"},
+        lambda: {"version": "0.4.1", "commit": "aaaaaaa111111111111111111111111111111111"},
     )
     monkeypatch.setattr(updater.httpx, "Client", FakeClientSameVer)
 
@@ -68,11 +76,17 @@ def test_check_for_updates_detects_new_version_and_same_version_dev_commit(monke
     assert res.short_remote_commit == "bbbbbbb"
     assert res.commit_message == "fix: hotfix scraper"
 
+    # Second call should send If-None-Match and gracefully reuse cached commit on 304 Not Modified
+    res_cached = updater.check_for_updates()
+    assert seen_if_none_match == ['"etag-v1"']
+    assert res_cached.update_available is True
+    assert res_cached.short_remote_commit == "bbbbbbb"
+
     # Case 2: Matching version and matching commit -> already up to date
     monkeypatch.setattr(
         updater,
         "get_installed_meta",
-        lambda: {"version": "0.4.0", "commit": "bbbbbbb999999999999999999999999999999999"},
+        lambda: {"version": "0.4.1", "commit": "bbbbbbb999999999999999999999999999999999"},
     )
     res_same = updater.check_for_updates()
     assert res_same.update_available is False
