@@ -2,8 +2,12 @@
 
 **KamuRadar**, Türkiye'deki resmi kamu personel alım portallarını (memur, 4/B sözleşmeli, sürekli/geçici işçi, akademik personel) periyodik olarak tarayan, yerel **Ollama** yapay zeka modeli ile senin profiline uygunluğunu inceleyen ve uygun ilan çıktığında **Linux masaüstü bildirimi** gönderen açık kaynaklı bir Qt6 (`PySide6`) masaüstü uygulamasıdır.
 
-## Özellikler (v0.3.0)
+## Özellikler (v0.4.0)
 
+- **Tek Tıkla Uygulama İçi & CLI Güncelleme (`kamuradar update`):**
+  - Açılışta GitHub'dan hem yeni sürümleri hem de `main` dalındaki geliştirme commit'lerini otomatik kontrol eder; güncelleme varsa üstte **Şimdi Güncelle** şeridi açılır.
+  - Mevcut sanal ortamı (`~/.local/share/kamuradar-app/.venv`) bozmadan ve PySide6'yı tekrar indirmeden saniyeler içinde yalnızca KamuRadar paketini günceller; **profilini ve kayıtlı ilan veritabanını korur**, ardından tek tıkla uygulamayı yeniden başlatır.
+  - Terminalden `kamuradar update` veya `kamuradar update --check` ile de kullanılabilir.
 - **Kesin İkili Uygunluk (Yüzdelik Skor / "Kısmen Uygun" Yok):**
   - Saçma `%70 uygun` veya `Kısmen Uygun` tahminleri tamamen kaldırıldı. Her ilan için kesin karar verilir: **✓ Başvurabilirsin**, **✕ Uygun Değil** veya detay metni siteden çekilemediyse **? Metin Eksik**.
   - **7 Zorunlu Şart Kapısı (Hepsi Sağlanmazsa Otomatik Ret):** Eğitim Düzeyi (`KPSSP94` lise / `KPSSP93` önlisans / `KPSSP3` lisans kesin ayrımı), Mezuniyet Bölümü / ÖSYM Nitelik Kodu (`4001`/`3001`/`2001` genel mezuniyet hariç bölüm metinde yoksa anında ret), KPSS Türü ve Taban Puanı, Yaş Sınırı, YDS/ALES, Özel Şartlar (Engelli/EKPSS ve Eski Hükümlü/TMY kotası varsayılan kapalı) ve Şehir Tercihi.
@@ -39,7 +43,7 @@
 ```bash
 rm -rf ~/kamu-radar && git clone https://github.com/whateverxxtr/kamu-radar.git ~/kamu-radar && cd ~/kamu-radar && ./install_cachyos.sh
 ```
-*(Eski sürüm otomatik kaldırılır; profilin ve kayıtlı veritabanın korunur. Veritabanını da sıfırlamak istersen `./install_cachyos.sh --purge-data` kullanabilirsin.)*
+*(Eski sürüm otomatik kaldırılır; profilin ve kayıtlı veritabanın korunur. Bundan sonraki güncellemeler için terminalde `kamuradar update` yazman veya uygulama içindeki **"Şimdi Güncelle"** butonuna basman yeterli!)*
 
 *(Opsiyonel — taranmış görsel PDF'ler için Türkçe OCR)*:
 ```bash
@@ -61,10 +65,12 @@ ollama pull qwen2.5:7b
 ```bash
 kamuradar                                         # Masaüstü uygulamasını açar
 kamuradar gui --minimized                         # Sistem tepsisinde gizli başlatır
+kamuradar update                                  # GitHub'dan son sürümü indirir ve hızlıca günceller
+kamuradar update --check                          # Yalnızca yeni güncelleme olup olmadığını kontrol eder
 kamuradar scan                                    # Aktif ilanları tarar, analiz eder ve bildirim/hatırlatma atar
 kamuradar list --eligible                         # Yalnızca aktif + uygun ilanları listeler
 kamuradar export --format ics --out ilanlar.ics   # Son başvuru tarihlerini takvime (.ics) aktarır
 kamuradar export --format csv --out ilanlar.csv   # İlanları CSV olarak dışa aktarır
 kamuradar serve --host 0.0.0.0 --port 8765        # Mobil uygulama için yerel REST API'yi başlatır
-kamuradar status                                  # Veritabanı, Ollama ve OCR durumunu gösterir
+kamuradar status                                  # Sürüm, veritabanı, Ollama ve OCR durumunu gösterir
 ```

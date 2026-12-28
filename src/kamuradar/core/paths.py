@@ -22,6 +22,12 @@ def get_data_dir() -> Path:
     return path
 
 
+def get_app_home() -> Path:
+    base = os.environ.get("XDG_DATA_HOME")
+    root = Path(base) if base else Path.home() / ".local" / "share"
+    return root / "kamuradar-app"
+
+
 def get_cache_dir() -> Path:
     base = os.environ.get("XDG_CACHE_HOME")
     root = Path(base) if base else Path.home() / ".cache"

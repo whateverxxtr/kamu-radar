@@ -118,6 +118,25 @@ def test_main_window_renders_binary_table_checklist_and_profile(tmp_path: Path) 
     assert built.kpss_scores["KPSSP3"] == 85.0
     assert built.eligible_for_disabled_quota is True
 
+    # Verify update banner shows when update is available and hides when up to date
+    from kamuradar.services.updater import UpdateCheckResult
+
+    assert win.update_bar.isHidden() is True
+    win._on_update_checked(
+        UpdateCheckResult(
+            current_version="0.4.0",
+            remote_version="0.5.0",
+            remote_commit="abcdef123456",
+            commit_message="v0.5.0: Yeni özellik",
+            update_available=True,
+        )
+    )
+    assert win.update_bar.isHidden() is False
+    assert "v0.5.0" in win.update_bar_lbl.text()
+    assert win.settings_widget.auto_update_cb.isChecked() is True
+    win.settings_widget.auto_update_cb.setChecked(False)
+    assert win.settings_widget.build_settings().auto_check_updates is False
+
     win.quit_app()
 
 

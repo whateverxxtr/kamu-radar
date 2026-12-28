@@ -55,6 +55,29 @@ python3 -m venv "$APP_HOME/.venv"
 "$APP_HOME/.venv/bin/pip" install --upgrade pip >/dev/null
 "$APP_HOME/.venv/bin/pip" install --no-cache-dir "$PROJECT_DIR"
 
+# Yüklü sürüm ve git commit bilgisini kaydet (uygulama içi güncelleme kontrolü için)
+INSTALLED_COMMIT="$(git -C "$PROJECT_DIR" rev-parse HEAD 2>/dev/null || echo "")"
+INSTALLED_VER="$("$APP_HOME/.venv/bin/python" -c "import kamuradar; print(kamuradar.__version__)" 2>/dev/null || echo "")"
+"$APP_HOME/.venv/bin/python" - "$APP_HOME/install_meta.json" "$INSTALLED_VER" "$INSTALLED_COMMIT" <<'PY'
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+Path(sys.argv[1]).write_text(
+    json.dumps(
+        {
+            "version": sys.argv[2],
+            "commit": sys.argv[3],
+            "installed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "repo": "whateverxxtr/kamu-radar",
+            "branch": "main",
+        },
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n",
+    encoding="utf-8",
+)
+PY
+
 # 3. Başlatıcı komut (.local/bin/kamuradar) — COSMIC Wayland + XWayland otomatik geçişli
 cat > "$BIN_DIR/kamuradar" <<EOF
 #!/usr/bin/env bash

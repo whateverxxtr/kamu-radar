@@ -59,9 +59,12 @@ from kamuradar.gui.workers import (
     ReanalyzeAllWorker,
     ReanalyzeJobWorker,
     ScanWorker,
+    UpdateApplyWorker,
+    UpdateCheckWorker,
 )
 from kamuradar.scrapers.registry import get_all_scrapers
 from kamuradar.services.exporter import export_jobs_to_csv, export_jobs_to_ics
+from kamuradar.services.updater import UpdateApplyResult, UpdateCheckResult, relaunch_app
 
 
 CATEGORY_MAP = dict(JOB_CATEGORIES)
@@ -69,18 +72,35 @@ SOURCE_NAME_MAP = {s.source_id: s.display_name for s in get_all_scrapers()}
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, db: Database, *, start_minimized: bool = False) -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        start_minimized: bool = False,
+        instance_server: object | None = None,
+        custom_db_path: str | None = None,
+    ) -> None:
         super().__init__()
         self.db = db
+        self._instance_server = instance_server
+        self._custom_db_path = custom_db_path
         self._force_quit = False
         self._current_jobs: list[JobWithAnalysis] = []
         self._selected_job_id: int | None = None
         self._chat_histories: dict[int, list[dict[str, str]]] = {}
+        self._last_update_check: UpdateCheckResult | None = None
+        self._update_check_silent = True
 
         self._scan_worker: ScanWorker | None = None
         self._reanalyze_job_worker: ReanalyzeJobWorker | None = None
         self._reanalyze_all_worker: ReanalyzeAllWorker | None = None
         self._chat_worker: JobChatWorker | None = None
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._update_apply_worker: UpdateApplyWorker | None = None
+
+        self._startup_update_timer = QTimer(self)
+        self._startup_update_timer.setSingleShot(True)
+        self._startup_update_timer.timeout.connect(self._maybe_auto_check_updates)
 
         self.setWindowTitle(f"{__app_name__} v{__version__} — Kamu İlanları AI Takipçisi")
         self.setWindowIcon(create_app_icon())
@@ -112,7 +132,7 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(1)
         app_lbl = QLabel("KamuRadar")
         app_lbl.setStyleSheet("font-size: 20px; font-weight: 800; color: #f8fafc;")
-        sub_lbl = QLabel("Türkiye Kamu İlanları • Yerel Ollama AI • ÖSYM / OCR / Takip")
+        sub_lbl = QLabel(f"v{__version__} • Türkiye Kamu İlanları • Yerel Ollama AI • ÖSYM / OCR / Takip")
         sub_lbl.setStyleSheet("font-size: 12px; color: #94a3b8;")
         title_col.addWidget(app_lbl)
         title_col.addWidget(sub_lbl)
@@ -165,6 +185,28 @@ class MainWindow(QMainWindow):
         ob_layout.addWidget(ob_btn)
         root.addWidget(self.onboarding_bar)
 
+        # Update notification banner (hidden until a newer GitHub version/commit is detected)
+        self.update_bar = QFrame()
+        self.update_bar.setStyleSheet(
+            "QFrame { background-color: #052e16; border: 1px solid #22c55e; border-radius: 8px; padding: 6px 10px; }"
+        )
+        upd_layout = QHBoxLayout(self.update_bar)
+        upd_layout.setContentsMargins(8, 4, 8, 4)
+        upd_layout.setSpacing(8)
+        self.update_bar_lbl = QLabel("Yeni KamuRadar güncellemesi mevcut.")
+        self.update_bar_lbl.setStyleSheet("color: #bbf7d0; font-weight: 600; border: none;")
+        self.update_bar_lbl.setWordWrap(True)
+        self.update_now_btn = QPushButton("Şimdi Güncelle")
+        self.update_now_btn.setObjectName("successBtn")
+        self.update_now_btn.clicked.connect(lambda: self.start_apply_update(force=False))
+        self.update_dismiss_btn = QPushButton("Sonra")
+        self.update_dismiss_btn.clicked.connect(self.update_bar.hide)
+        upd_layout.addWidget(self.update_bar_lbl, 1)
+        upd_layout.addWidget(self.update_now_btn)
+        upd_layout.addWidget(self.update_dismiss_btn)
+        self.update_bar.hide()
+        root.addWidget(self.update_bar)
+
         # Main Tabs
         self.tabs = QTabWidget()
         self.jobs_tab = self._build_jobs_tab()
@@ -174,6 +216,12 @@ class MainWindow(QMainWindow):
         self.settings_widget = SettingsWidget()
         self.settings_widget.settings_saved.connect(self._on_settings_saved)
         self.settings_widget.ollama_status_changed.connect(self._on_ollama_status_changed)
+        self.settings_widget.update_check_requested.connect(
+            lambda: self.check_for_updates_now(silent=False)
+        )
+        self.settings_widget.update_apply_requested.connect(
+            lambda: self.start_apply_update(force=False)
+        )
 
         self.tabs.addTab(self.jobs_tab, "Kamu İlanları")
         self.tabs.addTab(self.profile_widget, "Profilim")
@@ -502,6 +550,8 @@ class MainWindow(QMainWindow):
         self.refresh_stats()
         self.refresh_jobs_table()
         self.settings_widget.check_ollama_now()
+        if settings.auto_check_updates:
+            self._startup_update_timer.start(1500)
 
         last_log = self.db.get_last_scan_log()
         if last_log:
@@ -1088,6 +1138,130 @@ class MainWindow(QMainWindow):
             )
         self.ollama_pill.setToolTip(msg)
 
+    # --- GitHub Auto-Update & Clean Restart ---
+
+    def _maybe_auto_check_updates(self) -> None:
+        if self.db.get_settings().auto_check_updates:
+            self.check_for_updates_now(silent=True)
+
+    def check_for_updates_now(self, *, silent: bool = False) -> None:
+        if self._update_check_worker and self._update_check_worker.isRunning():
+            return
+        if self._update_apply_worker and self._update_apply_worker.isRunning():
+            return
+        self._update_check_silent = silent
+        if not silent:
+            self.status_lbl.setText("GitHub'dan güncelleme kontrol ediliyor...")
+        self.settings_widget.set_update_status(
+            "GitHub'dan son sürüm kontrol ediliyor...", color="#38bdf8", busy=True
+        )
+        self._update_check_worker = UpdateCheckWorker()
+        self._update_check_worker.checked.connect(self._on_update_checked)
+        self._update_check_worker.start()
+
+    def _on_update_checked(self, result: UpdateCheckResult) -> None:
+        self._last_update_check = result
+        if result.error:
+            self.settings_widget.set_update_status(result.error, color="#f59e0b", busy=False)
+            if not self._update_check_silent:
+                self.status_lbl.setText(result.error)
+            return
+
+        if result.update_available:
+            rem_tag = f"v{result.remote_version}"
+            if result.short_remote_commit:
+                rem_tag += f" ({result.short_remote_commit})"
+            msg_part = f" — {result.commit_message[:90]}" if result.commit_message else ""
+            banner_txt = f"Yeni KamuRadar güncellemesi hazır: {rem_tag}{msg_part}"
+            self.update_bar_lbl.setText(banner_txt)
+            self.update_now_btn.setEnabled(True)
+            self.update_bar.show()
+            self.settings_widget.set_update_status(
+                f"Yeni güncelleme var: {rem_tag}{msg_part}", color="#4ade80", busy=False
+            )
+            if not self._update_check_silent:
+                self.status_lbl.setText(f"Yeni sürüm bulundu: {rem_tag}")
+        else:
+            self.update_bar.hide()
+            cur_tag = f"v{result.current_version}"
+            if result.short_current_commit:
+                cur_tag += f" ({result.short_current_commit})"
+            ok_txt = f"En güncel sürümü kullanıyorsunuz ({cur_tag})."
+            self.settings_widget.set_update_status(ok_txt, color="#4ade80", busy=False)
+            if not self._update_check_silent:
+                self.status_lbl.setText(ok_txt)
+
+    def start_apply_update(self, *, force: bool = False) -> None:
+        if self._update_apply_worker and self._update_apply_worker.isRunning():
+            return
+        self.update_now_btn.setEnabled(False)
+        self.progress_bar.show()
+        self.status_lbl.setText("Güncelleme başlatılıyor...")
+        self.settings_widget.set_update_status(
+            "Güncelleme indiriliyor ve kuruluyor...", color="#38bdf8", busy=True
+        )
+        self._update_apply_worker = UpdateApplyWorker(
+            force=force,
+            check_result=self._last_update_check if (self._last_update_check and self._last_update_check.update_available) else None,
+        )
+        self._update_apply_worker.progress_changed.connect(self._on_update_progress)
+        self._update_apply_worker.finished_update.connect(self._on_update_applied)
+        self._update_apply_worker.start()
+
+    def _on_update_progress(self, msg: str) -> None:
+        self.status_lbl.setText(msg)
+        self.settings_widget.set_update_status(msg, color="#38bdf8", busy=True)
+
+    def _on_update_applied(self, res: UpdateApplyResult) -> None:
+        self.progress_bar.hide()
+        self.update_now_btn.setEnabled(True)
+
+        if not res.ok:
+            self.status_lbl.setText(f"Güncelleme başarısız: {res.message[:90]}")
+            self.settings_widget.set_update_status(res.message, color="#f87171", busy=False)
+            QMessageBox.warning(self, "Güncelleme Hatası", res.message)
+            return
+
+        if not res.restart_required:
+            self.update_bar.hide()
+            self.status_lbl.setText(res.message)
+            self.settings_widget.set_update_status(res.message, color="#4ade80", busy=False)
+            QMessageBox.information(self, "KamuRadar Güncel", res.message)
+            return
+
+        self.update_bar.hide()
+        self.status_lbl.setText(res.message)
+        self.settings_widget.set_update_status(
+            f"{res.message} Yeni sürüm için uygulamayı yeniden başlatın.",
+            color="#4ade80",
+            busy=False,
+        )
+        reply = QMessageBox.question(
+            self,
+            "KamuRadar Güncellendi",
+            f"{res.message}\n\nYeni sürümün açılması için KamuRadar şimdi yeniden başlatılsın mı?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.restart_app()
+
+    def restart_app(self) -> None:
+        """Cleanly release single-instance lock, relaunch updated KamuRadar, and quit."""
+        self._force_quit = True
+        self._stop_workers()
+        self.tray.hide()
+        if self._instance_server is not None:
+            try:
+                from PySide6.QtNetwork import QLocalServer
+
+                self._instance_server.close()
+                QLocalServer.removeServer("kamuradar-single-instance")
+            except Exception:
+                pass
+        relaunch_app(db_path=self._custom_db_path)
+        QApplication.quit()
+
     # --- Window / Tray Lifecycle ---
 
     def _restore_from_tray(self) -> None:
@@ -1117,11 +1291,15 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def _stop_workers(self) -> None:
+        if self._startup_update_timer.isActive():
+            self._startup_update_timer.stop()
         workers = [
             self._scan_worker,
             self._reanalyze_job_worker,
             self._reanalyze_all_worker,
             self._chat_worker,
+            self._update_check_worker,
+            self._update_apply_worker,
             getattr(self.settings_widget, "_ollama_worker", None),
         ]
         for worker in workers:
@@ -1163,7 +1341,12 @@ def run_gui(db_path: str | None = None, *, start_minimized: bool = False) -> int
     instance_server.listen(server_name)
 
     db = Database(db_path)
-    win = MainWindow(db, start_minimized=start_minimized)
+    win = MainWindow(
+        db,
+        start_minimized=start_minimized,
+        instance_server=instance_server,
+        custom_db_path=db_path,
+    )
 
     def _on_second_instance() -> None:
         conn = instance_server.nextPendingConnection()

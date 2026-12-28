@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from kamuradar import __version__
 from kamuradar.analyzer.ollama_client import RECOMMENDED_MODELS
 from kamuradar.core.models import AppSettings
 from kamuradar.core.text_utils import is_ocr_available
@@ -29,11 +30,14 @@ from kamuradar.services.systemd_helper import (
     get_timer_status,
     install_and_enable_timer,
 )
+from kamuradar.services.updater import GITHUB_REPO_URL, get_installed_meta
 
 
 class SettingsWidget(QWidget):
     settings_saved = Signal(object)  # AppSettings
     ollama_status_changed = Signal(bool, str)
+    update_check_requested = Signal()
+    update_apply_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -233,6 +237,44 @@ class SettingsWidget(QWidget):
         api_form.addRow("", api_hint)
 
         layout.addWidget(api_group)
+
+        # --- Group 5: App Updates (GitHub) ---
+        upd_group = QGroupBox("Uygulama Güncellemeleri (GitHub)")
+        upd_form = QFormLayout(upd_group)
+        upd_form.setSpacing(8)
+
+        meta = get_installed_meta()
+        commit_short = str(meta.get("commit") or "")[:7]
+        ver_text = f"v{__version__}" + (f" (commit {commit_short})" if commit_short else "")
+        self.version_lbl = QLabel(f"{ver_text}  •  {GITHUB_REPO_URL}")
+        self.version_lbl.setStyleSheet("color: #e2e8f0; font-weight: 600;")
+        upd_form.addRow("Mevcut Sürüm:", self.version_lbl)
+
+        self.auto_update_cb = QCheckBox(
+            "Açılışta GitHub'dan yeni sürüm veya geliştirme güncellemesi kontrol et"
+        )
+        self.auto_update_cb.setChecked(True)
+        upd_form.addRow("", self.auto_update_cb)
+
+        upd_btn_row = QHBoxLayout()
+        self.check_update_btn = QPushButton("Güncelleme Kontrol Et")
+        self.check_update_btn.clicked.connect(self.update_check_requested.emit)
+        self.apply_update_btn = QPushButton("Şimdi Güncelle")
+        self.apply_update_btn.setObjectName("successBtn")
+        self.apply_update_btn.clicked.connect(self.update_apply_requested.emit)
+        upd_btn_row.addWidget(self.check_update_btn)
+        upd_btn_row.addWidget(self.apply_update_btn)
+        upd_btn_row.addStretch()
+        upd_form.addRow("İşlemler:", upd_btn_row)
+
+        self.update_status_lbl = QLabel(
+            "Profilin ve kayıtlı ilan veritabanın güncellemelerde korunur. Terminalden: `kamuradar update`"
+        )
+        self.update_status_lbl.setWordWrap(True)
+        self.update_status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        upd_form.addRow("Durum:", self.update_status_lbl)
+
+        layout.addWidget(upd_group)
         layout.addStretch()
 
         scroll.setWidget(content)
@@ -245,6 +287,18 @@ class SettingsWidget(QWidget):
         self.save_btn.clicked.connect(lambda: self.settings_saved.emit(self.build_settings()))
         btn_row.addWidget(self.save_btn)
         outer.addLayout(btn_row)
+
+    def set_update_status(
+        self,
+        text: str,
+        *,
+        color: str = "#94a3b8",
+        busy: bool = False,
+    ) -> None:
+        self.update_status_lbl.setText(text)
+        self.update_status_lbl.setStyleSheet(f"color: {color}; font-size: 12px;")
+        self.check_update_btn.setEnabled(not busy)
+        self.apply_update_btn.setEnabled(not busy)
 
     def load_settings(self, settings: AppSettings) -> None:
         self.use_ollama_cb.setChecked(settings.use_ollama)
@@ -264,6 +318,7 @@ class SettingsWidget(QWidget):
         self.desktop_notif_cb.setChecked(settings.desktop_notifications)
         self.deadline_rem_cb.setChecked(settings.deadline_reminders)
         self.tray_cb.setChecked(settings.minimize_to_tray)
+        self.auto_update_cb.setChecked(settings.auto_check_updates)
         self.interval_spin.setValue(settings.scan_interval_minutes)
 
         self.ntfy_url_edit.setText(settings.ntfy_url)
@@ -290,6 +345,7 @@ class SettingsWidget(QWidget):
             hide_expired=self.hide_expired_cb.isChecked(),
             enable_pdf_ocr=self.ocr_cb.isChecked(),
             minimize_to_tray=self.tray_cb.isChecked(),
+            auto_check_updates=self.auto_update_cb.isChecked(),
             max_jobs_per_source=self.max_per_src_spin.value(),
             ntfy_url=self.ntfy_url_edit.text().strip(),
             api_host=self.api_host_edit.text().strip() or "127.0.0.1",

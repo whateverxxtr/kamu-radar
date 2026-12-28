@@ -142,6 +142,7 @@ class AppSettings:
     only_eligible_default: bool = False
     enable_pdf_ocr: bool = True
     minimize_to_tray: bool = True
+    auto_check_updates: bool = True
     max_jobs_per_source: int = 40
     ntfy_url: str = ""
     api_host: str = "127.0.0.1"

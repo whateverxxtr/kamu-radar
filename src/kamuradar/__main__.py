@@ -13,6 +13,7 @@ from kamuradar.core.text_utils import is_ocr_available
 from kamuradar.services.api_server import build_api_server
 from kamuradar.services.exporter import export_jobs_to_csv, export_jobs_to_ics
 from kamuradar.services.scanner import ScanService
+from kamuradar.services.updater import apply_update, check_for_updates, get_installed_meta
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,6 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
     srv_p.add_argument("--port", type=int, default=None, help="Port numarası (varsayılan 8765)")
     srv_p.add_argument("--token", default=None, help="İsteğe bağlı Bearer token")
 
+    upd_p = sub.add_parser("update", help="GitHub'dan yeni KamuRadar sürümünü kontrol et ve güncelle")
+    upd_p.add_argument("--check", action="store_true", help="Yalnızca yeni sürüm olup olmadığını kontrol et")
+    upd_p.add_argument("--force", action="store_true", help="Aynı sürüm olsa bile yeniden yükle")
+
     sub.add_parser("status", help="Veritabanı, Ollama ve OCR durumunu göster")
     return parser
 
@@ -61,6 +66,31 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cmd = args.command or "gui"
+
+    if cmd == "update":
+        if args.check:
+            info = check_for_updates()
+            if info.error:
+                print(f"[HATA] {info.error}")
+                return 1
+            cur_c = f" ({info.short_current_commit})" if info.short_current_commit else ""
+            rem_c = f" ({info.short_remote_commit})" if info.short_remote_commit else ""
+            print(f"Yüklü sürüm  : v{info.current_version}{cur_c}")
+            print(f"GitHub sürüm : v{info.remote_version}{rem_c}")
+            if info.commit_message:
+                print(f"Son değişiklik: {info.commit_message}")
+            if info.update_available:
+                print("Durum        : YENİ GÜNCELLEME VAR — kurmak için `kamuradar update` çalıştırın.")
+            else:
+                print("Durum        : En güncel sürümü kullanıyorsunuz.")
+            return 0
+
+        res = apply_update(
+            progress=lambda msg: print(f"[KamuRadar Güncelleme] {msg}", flush=True),
+            force=args.force,
+        )
+        print(res.message)
+        return 0 if res.ok else 1
 
     if cmd == "gui":
         from kamuradar.gui.main_window import run_gui
@@ -138,9 +168,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "status":
+        meta = get_installed_meta()
+        commit_tag = f" ({meta['commit'][:7]})" if meta.get("commit") else ""
         stats = db.get_stats(active_only=True)
         settings = db.get_settings()
         ok, msg, models = OllamaClient(settings.ollama_url).health_check()
+        print(f"Sürüm      : v{__version__}{commit_tag}")
         print(f"Veritabanı : {db.db_path}")
         print(
             f"Aktif İlan : Toplam {stats['total']} | Başvurabilirsin {stats['uygun']} | "

@@ -146,3 +146,33 @@ class OllamaCheckWorker(QThread):
         client = OllamaClient(base_url=self.base_url)
         ok, msg, models = client.health_check()
         self.checked.emit(ok, msg, models)
+
+
+class UpdateCheckWorker(QThread):
+    checked = Signal(object)  # UpdateCheckResult
+
+    def run(self) -> None:
+        from kamuradar.services.updater import check_for_updates
+
+        result = check_for_updates()
+        self.checked.emit(result)
+
+
+class UpdateApplyWorker(QThread):
+    progress_changed = Signal(str)
+    finished_update = Signal(object)  # UpdateApplyResult
+
+    def __init__(self, *, force: bool = False, check_result=None) -> None:
+        super().__init__()
+        self.force = force
+        self.check_result = check_result
+
+    def run(self) -> None:
+        from kamuradar.services.updater import apply_update
+
+        result = apply_update(
+            progress=self.progress_changed.emit,
+            force=self.force,
+            check_result=self.check_result,
+        )
+        self.finished_update.emit(result)
