@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from kamuradar.analyzer.ollama_client import OllamaClient
+from kamuradar.analyzer.ollama_client import OllamaClient, pick_best_ollama_model
 from kamuradar.analyzer.prefilter import build_focused_excerpt, run_prefilter
 from kamuradar.core.database import utc_now_iso
 from kamuradar.core.models import (
@@ -23,6 +23,7 @@ class EligibilityEngine:
             base_url=settings.ollama_url,
             timeout_sec=settings.ollama_timeout_sec,
         )
+        self.active_model = settings.ollama_model.strip()
         self._ollama_checked = False
         self._ollama_ready = False
         self._ollama_error = ""
@@ -35,15 +36,10 @@ class EligibilityEngine:
             self._ollama_checked = True
             if ok and models:
                 target = self.settings.ollama_model.strip()
-                if any(m == target or m.startswith(target + ":") for m in models):
-                    self._ollama_ready = True
-                    self._ollama_error = ""
-                else:
-                    self._ollama_ready = False
-                    self._ollama_error = (
-                        f"Seçili model '{target}' Ollama'da yüklü değil "
-                        f"(yüklü modeller: {', '.join(models[:5])})."
-                    )
+                resolved = pick_best_ollama_model(target, models)
+                self.active_model = resolved
+                self._ollama_ready = True
+                self._ollama_error = ""
             else:
                 self._ollama_ready = False
                 self._ollama_error = msg
@@ -129,11 +125,12 @@ class EligibilityEngine:
             ready, err = self.ensure_ollama_ready()
             if ready:
                 try:
+                    model_name = self.active_model or self.settings.ollama_model
                     focused = build_focused_excerpt(
                         job, profile, max_chars=self.settings.ollama_max_chars
                     )
                     parsed, raw = self.ollama.analyze_eligibility(
-                        self.settings.ollama_model, job, profile, focused
+                        model_name, job, profile, focused
                     )
                     checks = {**pre.checks, **(parsed.get("checks") or {})}
                     failed_checks = [
@@ -181,7 +178,7 @@ class EligibilityEngine:
                         osym_codes=pre.osym_codes,
                         extracted_deadline=parsed.get("extracted_deadline") or pre.extracted_deadline,
                         extracted_kpss=parsed.get("extracted_kpss") or pre.extracted_kpss,
-                        model_used=f"ollama:{self.settings.ollama_model}",
+                        model_used=f"ollama:{model_name}",
                         analyzed_at=now,
                         raw_response=raw[:4000],
                     )
@@ -240,9 +237,10 @@ class EligibilityEngine:
         ready, err = self.ensure_ollama_ready()
         if not ready:
             raise RuntimeError(err or "Ollama erişilebilir değil.")
+        model_name = self.active_model or self.settings.ollama_model
         focused = build_focused_excerpt(job, profile, max_chars=self.settings.ollama_max_chars)
         return self.ollama.ask_about_job(
-            self.settings.ollama_model,
+            model_name,
             job,
             profile,
             focused,

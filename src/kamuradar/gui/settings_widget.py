@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from kamuradar import __version__
-from kamuradar.analyzer.ollama_client import RECOMMENDED_MODELS
+from kamuradar.analyzer.ollama_client import RECOMMENDED_MODELS, pick_best_ollama_model
 from kamuradar.core.models import AppSettings
 from kamuradar.core.text_utils import is_ocr_available
 from kamuradar.gui.workers import OllamaCheckWorker
@@ -35,7 +35,7 @@ from kamuradar.services.updater import GITHUB_REPO_URL, get_installed_meta
 
 class SettingsWidget(QWidget):
     settings_saved = Signal(object)  # AppSettings
-    ollama_status_changed = Signal(bool, str)
+    ollama_status_changed = Signal(bool, str, str)  # ready, msg, active_model
     update_check_requested = Signal()
     update_apply_requested = Signal()
 
@@ -367,16 +367,16 @@ class SettingsWidget(QWidget):
         self.ollama_status_lbl.setStyleSheet(
             "color: #22c55e; font-weight: 600;" if ok and models else "color: #f59e0b;"
         )
+        active_model = ""
         if models:
             current = self.model_combo.currentText().strip()
+            resolved = pick_best_ollama_model(current, models)
             self.model_combo.clear()
             for m in models:
                 self.model_combo.addItem(m)
-            if current in models:
-                self.model_combo.setCurrentText(current)
-            else:
-                self.model_combo.setCurrentIndex(0)
-        self.ollama_status_changed.emit(bool(ok and models), msg)
+            self.model_combo.setCurrentText(resolved)
+            active_model = resolved
+        self.ollama_status_changed.emit(bool(ok and models), msg, active_model)
 
     def _send_test_notification(self) -> None:
         ok = DesktopNotifier(ntfy_url=self.ntfy_url_edit.text().strip()).send(

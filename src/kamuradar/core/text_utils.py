@@ -193,8 +193,8 @@ def extract_text_from_pdf_bytes(
         chunks = []
 
     extracted = clean_whitespace("\n\n".join(chunks))
-    if len(extracted) < 80 and enable_ocr and is_ocr_available():
-        ocr_text = ocr_pdf_bytes(pdf_bytes, max_pages=min(max_pages, 8))
+    if len(extracted) < 350 and enable_ocr and is_ocr_available():
+        ocr_text = ocr_pdf_bytes(pdf_bytes, max_pages=min(max_pages, 10))
         if len(ocr_text) > len(extracted):
             return ocr_text
     return extracted

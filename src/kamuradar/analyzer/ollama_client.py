@@ -16,12 +16,50 @@ _EDU_LABEL = dict(EDUCATION_LEVELS)
 _CAT_LABEL = dict(JOB_CATEGORIES)
 
 RECOMMENDED_MODELS = (
+    "qwen3.5:9b",
+    "qwen3:8b",
     "qwen2.5:7b",
     "qwen2.5:14b",
-    "qwen3:8b",
     "gemma2:9b",
     "llama3.1:8b",
 )
+
+_MODEL_PRIORITY_PREFIXES = (
+    "qwen3.5",
+    "qwen3",
+    "qwen2.5",
+    "qwen",
+    "gemma3",
+    "gemma2",
+    "llama3",
+    "mistral",
+    "deepseek",
+)
+
+
+def pick_best_ollama_model(preferred: str, installed_models: list[str]) -> str:
+    """Resolve preferred model against installed Ollama models, auto-falling back to the best installed model."""
+    cleaned = [m.strip() for m in installed_models if m and m.strip()]
+    if not cleaned:
+        return (preferred or "").strip()
+
+    target = (preferred or "").strip()
+    if target:
+        for m in cleaned:
+            if m == target:
+                return m
+        target_low = target.lower()
+        for m in cleaned:
+            ml = m.lower()
+            if ml == target_low or ml.startswith(target_low + ":"):
+                return m
+
+    for prefix in _MODEL_PRIORITY_PREFIXES:
+        for m in cleaned:
+            if m.lower().startswith(prefix):
+                return m
+    return cleaned[0]
+
 
 RESPONSE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -164,12 +202,30 @@ class OllamaClient:
                     }
                 )
                 if models:
-                    return True, f"Ollama aktif ({len(models)} model yüklü).", models
-                return True, "Ollama aktif ancak yüklü model bulunamadı (`ollama pull qwen2.5:7b`).", []
+                    return True, f"Ollama aktif ({len(models)} model yüklü: {', '.join(models[:3])}).", models
+                return True, "Ollama aktif ancak yüklü model bulunamadı (`ollama pull qwen3.5:9b`).", []
         except httpx.ConnectError:
             return False, f"Ollama sunucusuna bağlanılamadı ({self.base_url}). `systemctl start ollama` veya `ollama serve` çalıştırın.", []
         except Exception as exc:
             return False, f"Ollama bağlantı hatası: {exc}", []
+
+    def _post_chat_with_fallbacks(
+        self, client: httpx.Client, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Call /api/chat while tolerating older Ollama servers that reject `think` or JSON schema `format`."""
+        resp = client.post(f"{self.base_url}/api/chat", json=payload)
+        if resp.status_code == 400 and "think" in payload:
+            retry_payload = {k: v for k, v in payload.items() if k != "think"}
+            resp = client.post(f"{self.base_url}/api/chat", json=retry_payload)
+            if resp.status_code == 400 and isinstance(retry_payload.get("format"), dict):
+                retry_payload["format"] = "json"
+                resp = client.post(f"{self.base_url}/api/chat", json=retry_payload)
+        elif resp.status_code == 400 and isinstance(payload.get("format"), dict):
+            retry_payload = dict(payload)
+            retry_payload["format"] = "json"
+            resp = client.post(f"{self.base_url}/api/chat", json=retry_payload)
+        resp.raise_for_status()
+        return resp.json()
 
     def analyze_eligibility(
         self,
@@ -182,10 +238,12 @@ class OllamaClient:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": build_user_prompt(job, profile, focused_text)},
         ]
-        payload = {
+        # Disable slow chain-of-thought mode on qwen3 / qwen3.5 / deepseek-r1 for fast reliable JSON
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": False,
+            "think": False,
             "format": RESPONSE_JSON_SCHEMA,
             "options": {
                 "temperature": 0.0,
@@ -194,14 +252,12 @@ class OllamaClient:
         }
 
         with httpx.Client(timeout=httpx.Timeout(self.timeout_sec, connect=8.0)) as client:
-            resp = client.post(f"{self.base_url}/api/chat", json=payload)
-            if resp.status_code == 400:
-                payload["format"] = "json"
-                resp = client.post(f"{self.base_url}/api/chat", json=payload)
-            resp.raise_for_status()
-            body = resp.json()
+            body = self._post_chat_with_fallbacks(client, payload)
 
-        raw_content = str((body.get("message") or {}).get("content") or "").strip()
+        msg_obj = body.get("message") or {}
+        raw_content = str(msg_obj.get("content") or "").strip()
+        if not raw_content and msg_obj.get("thinking"):
+            raw_content = str(msg_obj.get("thinking") or "").strip()
         parsed = parse_llm_json(raw_content)
         return parsed, raw_content
 
@@ -232,21 +288,23 @@ class OllamaClient:
                 messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": question.strip()})
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": False,
+            "think": False,
             "options": {
                 "temperature": 0.2,
                 "num_ctx": 8192,
             },
         }
         with httpx.Client(timeout=httpx.Timeout(self.timeout_sec, connect=8.0)) as client:
-            resp = client.post(f"{self.base_url}/api/chat", json=payload)
-            resp.raise_for_status()
-            body = resp.json()
+            body = self._post_chat_with_fallbacks(client, payload)
 
-        raw = str((body.get("message") or {}).get("content") or "").strip()
+        msg_obj = body.get("message") or {}
+        raw = str(msg_obj.get("content") or "").strip()
+        if not raw and msg_obj.get("thinking"):
+            raw = str(msg_obj.get("thinking") or "").strip()
         return _THINK_TAG_RE.sub("", raw).strip() or "Yanıt üretilemedi."
 
 

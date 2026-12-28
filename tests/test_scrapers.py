@@ -63,3 +63,51 @@ def test_sbb_listing_parser() -> None:
     assert entries[0]["external_id"] == "4455"
     assert entries[0]["institution"] == "SAĞLIK BAKANLIĞI"
     assert entries[0]["deadline"] == "4 Ocak"
+
+
+def test_sbb_nav2_listing_dates_cancelled_and_direct_pdf(monkeypatch) -> None:
+    html = """
+    <html><body>
+      <ul id="nav2">
+        <li>
+          <time><h4>28</h4><h3>Aralık</h3></time>
+          <a class="xx" href="ilanDetay.aspx?kod=AAA111">
+            <span class="alt_p1">KIYI EMNİYETİ GENEL MÜDÜRLÜĞÜ</span>
+            <span class="alt_p2">48 SÜREKLİ İŞÇİ ALACAK <em>28 Aralık - 4 Ocak</em></span>
+          </a>
+          <a class="xx" href="ilanDetay.aspx?kod=BBB222">
+            <span class="alt_p1">KIYI EMNİYETİ GENEL MÜDÜRLÜĞÜ</span>
+            <span class="alt_p2">48 SÜREKLİ İŞÇİ ALACAK <em>28 Aralık - 4 Ocak</em></span>
+          </a>
+          <a class="xx" href="ilanDetay.aspx?kod=CCC333">
+            <span class="alt_p1">SİNOP ÜNİVERSİTESİ</span>
+            <span class="alt_p2">1 PERSONEL ALIMI İPTAL İLANI <em>28 Aralık - 29 Aralık</em></span>
+          </a>
+        </li>
+      </ul>
+    </body></html>
+    """
+    scraper = SbbKamuIlanScraper()
+    entries = scraper._extract_listing_links(BeautifulSoup(html, "lxml"))
+    # Duplicate rotating kod token merged, cancelled notice skipped
+    assert len(entries) == 1
+    assert entries[0]["institution"] == "KIYI EMNİYETİ GENEL MÜDÜRLÜĞÜ"
+    assert entries[0]["title"] == "48 SÜREKLİ İŞÇİ ALACAK"
+    assert entries[0]["deadline"] == "4 Ocak"
+    assert entries[0]["deadline_iso"].endswith("-01-04")
+    assert entries[0]["application_start"].endswith("-12-28")
+
+    # Direct %PDF response from ilanDetay.aspx?kod=... must be extracted as PDF (not HTML!)
+    monkeypatch.setattr(
+        "kamuradar.scrapers.sbb_kamuilan.extract_text_from_pdf_bytes",
+        lambda b, max_pages=30, enable_ocr=True: "48 Sürekli İşçi Alım İlanı tam PDF metni ve başvuru şartları.",
+    )
+    parsed = scraper._parse_detail_response(
+        None,
+        b"%PDF-1.7 fake-pdf-bytes",
+        "application/pdf",
+        "",
+        "https://kamuilan.sbb.gov.tr/ilanDetay.aspx?kod=AAA111",
+    )
+    assert "tam PDF metni" in parsed["text"]
+    assert parsed["pdf_urls"] == ["https://kamuilan.sbb.gov.tr/ilanDetay.aspx?kod=AAA111"]

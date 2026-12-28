@@ -90,7 +90,7 @@ class KariyerKapisiScraper(BaseScraper):
                             meta["sub_position_count"] = enriched.get("sub_count", 0)
                     except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout):
                         api_fail_streak += 1
-                        if api_fail_streak >= 2:
+                        if api_fail_streak >= 3:
                             api_available = False
                         meta["api_note"] = "api.kariyerkapisi.gov.tr erişilemedi (RSS özeti kullanıldı)"
                     except Exception:
@@ -196,7 +196,7 @@ class KariyerKapisiScraper(BaseScraper):
             f"{self.API_BASE}/ilan/GetIlanPreviewPublic",
             json={"ilanGuid": guid},
             headers=headers,
-            timeout=httpx.Timeout(6.0, connect=4.0),
+            timeout=httpx.Timeout(12.0, connect=6.0),
         )
         if r_main.status_code != 200:
             return None
@@ -231,7 +231,7 @@ class KariyerKapisiScraper(BaseScraper):
                 f"{self.API_BASE}/altilan/GetAltIlanInfoByIlanIdPublic",
                 json={"ilanGuid": guid},
                 headers=headers,
-                timeout=httpx.Timeout(6.0, connect=4.0),
+                timeout=httpx.Timeout(12.0, connect=6.0),
             )
             if r_sub.status_code == 200:
                 sub_items = r_sub.json()

@@ -1149,10 +1149,14 @@ class MainWindow(QMainWindow):
         self.refresh_jobs_table()
         self.settings_widget.check_ollama_now()
 
-    def _on_ollama_status_changed(self, ready: bool, msg: str) -> None:
+    def _on_ollama_status_changed(self, ready: bool, msg: str, active_model: str = "") -> None:
         settings = self.db.get_settings()
+        model_label = active_model.strip() or settings.ollama_model
+        if ready and active_model.strip() and settings.ollama_model != active_model.strip():
+            settings.ollama_model = active_model.strip()
+            self.db.save_settings(settings)
         if ready:
-            self.ollama_pill.setText(f"Ollama: {settings.ollama_model}")
+            self.ollama_pill.setText(f"Ollama: {model_label}")
             self.ollama_pill.setStyleSheet(
                 "background-color: #052e16; border: 1px solid #22c55e; border-radius: 12px; "
                 "padding: 5px 11px; color: #86efac; font-size: 12px; font-weight: 700;"

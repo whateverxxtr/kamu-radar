@@ -150,6 +150,11 @@ def test_main_window_renders_binary_table_checklist_and_profile(tmp_path: Path) 
     assert win._restart_timer.isActive() is True
     assert "Yeniden başlatılıyor" in win.header_update_btn.text()
 
+    # Verify auto-persisting detected Ollama model (e.g. qwen3.5:9b) into DB + header pill
+    win._on_ollama_status_changed(True, "Ollama aktif (1 model yüklü: qwen3.5:9b).", "qwen3.5:9b")
+    assert db.get_settings().ollama_model == "qwen3.5:9b"
+    assert "qwen3.5:9b" in win.ollama_pill.text()
+
     assert win.settings_widget.auto_update_cb.isChecked() is True
     win.settings_widget.auto_update_cb.setChecked(False)
     assert win.settings_widget.build_settings().auto_check_updates is False

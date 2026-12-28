@@ -176,6 +176,31 @@ class Database:
             if iso:
                 conn.execute("UPDATE jobs SET deadline_iso = ? WHERE id = ?", (iso, row["id"]))
 
+        # One-time v0.4.2 cleanup: remove old broken SBB rows that lacked PDF text (preserving favorites/applied)
+        # and queue old prefilter-only rows for fresh Ollama verification.
+        mig_row = conn.execute(
+            "SELECT 1 FROM kv_store WHERE key = 'migration_v042_sbb_and_ollama'"
+        ).fetchone()
+        if mig_row is None:
+            conn.execute(
+                """
+                DELETE FROM jobs
+                WHERE source = 'sbb_kamuilan'
+                  AND user_status = 'yeni'
+                  AND length(COALESCE(raw_text, '')) < 220
+                """
+            )
+            conn.execute(
+                "DELETE FROM analyses WHERE job_id NOT IN (SELECT id FROM jobs)"
+            )
+            conn.execute(
+                "UPDATE analyses SET verdict = 'bekliyor' WHERE model_used = 'prefilter-only'"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO kv_store(key, value_json, updated_at) VALUES (?, ?, ?)",
+                ("migration_v042_sbb_and_ollama", '{"done": true}', utc_now_iso()),
+            )
+
     # --- KV: Profile & Settings ---
 
     def _get_kv(self, key: str) -> dict[str, Any] | None:
@@ -324,6 +349,11 @@ class Database:
                     job_id,
                 ),
             )
+            if old_raw_len < 220 and len(best_raw or "") >= 220:
+                conn.execute(
+                    "UPDATE analyses SET verdict = 'bekliyor' WHERE job_id = ? AND verdict = 'kontrol_et'",
+                    (job_id,),
+                )
             return job_id, False, changed
 
     def get_job(self, job_id: int) -> JobWithAnalysis | None:

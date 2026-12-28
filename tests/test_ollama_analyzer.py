@@ -291,3 +291,115 @@ def test_engine_falls_back_gracefully_when_ollama_offline(monkeypatch) -> None:
     res_bad = engine.analyze(bad_job, profile)
     assert res_bad.verdict == "uygun_degil"
     assert res_bad.model_used == "strict-prefilter"
+
+
+def test_engine_auto_selects_installed_qwen35_when_default_missing(monkeypatch) -> None:
+    """When DB default is qwen2.5:7b but user has qwen3.5:9b installed, engine MUST auto-use qwen3.5:9b."""
+    settings = AppSettings(use_ollama=True, ollama_model="qwen2.5:7b")
+    engine = EligibilityEngine(settings)
+
+    monkeypatch.setattr(
+        engine.ollama,
+        "health_check",
+        lambda: (True, "Ollama aktif (1 model yüklü: qwen3.5:9b).", ["qwen3.5:9b"]),
+    )
+    called_models: list[str] = []
+
+    def fake_analyze(model, job, profile, text):
+        called_models.append(model)
+        return (
+            {
+                "eligible": True,
+                "matched_positions": ["Bilişim Uzmanı"],
+                "evidence_quote": "Bilgisayar Mühendisliği lisans mezunu ve KPSSP3 >= 70.",
+                "checks": dict(_ALL_TRUE_CHECKS),
+                "summary": "Şartlarınız uyuyor.",
+                "reasons_for": ["Bölüm ve KPSS uygun"],
+                "blocking_reasons": [],
+                "required_documents": ["Diploma"],
+                "extracted_deadline": "15.01.2027",
+                "extracted_kpss": "KPSSP3 >= 70",
+            },
+            "{}",
+        )
+
+    monkeypatch.setattr(engine.ollama, "analyze_eligibility", fake_analyze)
+
+    profile = UserProfile(
+        education_level="lisans",
+        departments=["Bilgisayar Mühendisliği"],
+        kpss_scores={"KPSSP3": 84.0},
+    )
+    job = JobPosting(
+        id=42,
+        source="sbb_kamuilan",
+        external_id="sbb-42",
+        title="Bilişim Personeli Alım İlanı",
+        institution="Bakanlık",
+        url="https://kamuilan.sbb.gov.tr/ilanDetay.aspx?kod=xyz",
+        category="sozlesmeli",
+        raw_text=(
+            "Bakanlığımız bünyesinde istihdam edilmek üzere fakültelerin Bilgisayar Mühendisliği "
+            "lisans programından mezun, 2024 KPSSP3 puan türünden en az 70 puan almış ve 35 yaşını "
+            "doldurmamış adaylar arasından sözleşmeli bilişim personeli alınacaktır."
+        ),
+    )
+
+    res = engine.analyze(job, profile)
+    assert called_models == ["qwen3.5:9b"]
+    assert res.model_used == "ollama:qwen3.5:9b"
+    assert res.verdict == "uygun"
+
+
+def test_ollama_client_sends_think_false_and_retries_400(monkeypatch) -> None:
+    from kamuradar.analyzer.ollama_client import OllamaClient
+
+    sent_payloads: list[dict] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict | None = None) -> None:
+            self.status_code = status_code
+            self._body = body or {}
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> dict:
+            return self._body
+
+    class FakeHttpClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, _url: str, json: dict):
+            sent_payloads.append(dict(json))
+            # Simulate older Ollama rejecting `think: false` on first call
+            if "think" in json:
+                return FakeResp(400)
+            return FakeResp(
+                200,
+                {
+                    "message": {
+                        "content": '{"eligible": false, "checks": {"education_ok": true, "department_ok": false, "kpss_ok": true, "age_ok": true, "yds_ales_ok": true, "special_conditions_ok": true, "city_ok": true}, "matched_positions": [], "evidence_quote": "", "summary": "Bölüm tutmuyor.", "reasons_for": [], "blocking_reasons": ["Bölüm tutmuyor."], "required_documents": [], "extracted_deadline": "", "extracted_kpss": ""}'
+                    }
+                },
+            )
+
+    monkeypatch.setattr("kamuradar.analyzer.ollama_client.httpx.Client", FakeHttpClient)
+    client = OllamaClient()
+    parsed, _raw = client.analyze_eligibility(
+        "qwen3.5:9b",
+        JobPosting(source="sbb_kamuilan", external_id="1", title="Test", institution="Kurum", url="https://x"),
+        UserProfile(departments=["Bilgisayar Mühendisliği"]),
+        "İlan metni",
+    )
+    assert sent_payloads[0].get("think") is False
+    assert "think" not in sent_payloads[1]
+    assert parsed["eligible"] is False
