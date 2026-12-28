@@ -3,11 +3,38 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/kamuradar-app"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/kamuradar"
 BIN_DIR="$HOME/.local/bin"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+PURGE_DATA=0
 
-echo "==> KamuRadar CachyOS / Arch Linux Kurulumu"
+for arg in "$@"; do
+    [[ "$arg" == "--purge-data" ]] && PURGE_DATA=1
+done
+
+echo "==> KamuRadar CachyOS / Arch Linux Temiz Kurulumu"
+
+# 0. Eski sürümü durdur ve tamamen temizle (profil/veritabanı varsayılan olarak korunur)
+echo "==> Eski sürüm kontrol ediliyor ve temizleniyor..."
+pkill -f "kamuradar-app/.venv/bin/kamuradar" >/dev/null 2>&1 || true
+pkill -f "python.*-m kamuradar" >/dev/null 2>&1 || true
+sleep 0.4
+
+if command -v pacman >/dev/null 2>&1 && pacman -Qi kamuradar >/dev/null 2>&1; then
+    echo "==> Eski pacman kamuradar paketi kaldırılıyor..."
+    sudo pacman -Rns --noconfirm kamuradar || true
+fi
+
+rm -rf "$APP_HOME"
+rm -f "$BIN_DIR/kamuradar" "$DESKTOP_DIR/kamuradar.desktop" "$ICON_DIR/kamuradar.svg"
+
+if [[ "$PURGE_DATA" -eq 1 ]]; then
+    echo "==> --purge-data seçildi: eski profil ve veritabanı siliniyor ($DATA_DIR)"
+    rm -rf "$DATA_DIR"
+else
+    echo "==> Profil ve kayıtlı ilan veritabanı korunuyor: $DATA_DIR"
+fi
 
 # 1. Sistem bağımlılıklarını kontrol et (CachyOS / COSMIC Wayland uyumlu)
 if command -v pacman >/dev/null 2>&1; then
@@ -21,12 +48,12 @@ if command -v pacman >/dev/null 2>&1; then
     fi
 fi
 
-# 2. İzole Python sanal ortamı oluştur ve paketi kur
-echo "==> Sanal ortam kuruluyor: $APP_HOME/.venv"
+# 2. Temiz izole Python sanal ortamı oluştur ve yeni sürümü kur
+echo "==> Yeni sanal ortam kuruluyor: $APP_HOME/.venv"
 mkdir -p "$APP_HOME" "$BIN_DIR" "$DESKTOP_DIR" "$ICON_DIR"
 python3 -m venv "$APP_HOME/.venv"
 "$APP_HOME/.venv/bin/pip" install --upgrade pip >/dev/null
-"$APP_HOME/.venv/bin/pip" install "$PROJECT_DIR"
+"$APP_HOME/.venv/bin/pip" install --no-cache-dir "$PROJECT_DIR"
 
 # 3. Başlatıcı komut (.local/bin/kamuradar) — COSMIC Wayland + XWayland otomatik geçişli
 cat > "$BIN_DIR/kamuradar" <<EOF
